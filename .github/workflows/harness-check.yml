@@ -16,6 +16,10 @@ on:
       - 'bin/test-agent-harness-sync.sh'
       - 'dev/lib/session-brief.sh'
       - 'bin/test-session-brief.sh'
+      - 'dev/lib/notify.sh'
+      - 'bin/test-notify.sh'
+      - 'dev/lib/status-board.sh'
+      - 'bin/test-status-board.sh'
 
 jobs:
   check-harness:
@@ -41,3 +45,9 @@ jobs:
       - name: Test session-brief.sh
         if: hashFiles('bin/test-session-brief.sh') != ''
         run: sh bin/test-session-brief.sh
+      - name: Test notify.sh
+        if: hashFiles('bin/test-notify.sh') != ''
+        run: sh bin/test-notify.sh
+      - name: Test status-board.sh
+        if: hashFiles('bin/test-status-board.sh') != ''
+        run: sh bin/test-status-board.sh
