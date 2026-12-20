@@ -16,7 +16,9 @@ once:
              with its pace, its projected end and a state; quota_line, quota_brief,
              quota_paces: the same window in words
   sessions   live_registry, session_files, session_row, subagent_row, running_sessions:
-             the live registry and the last 256 KB of each transcript; toplevel,
+             the live registry and the last 256 KB of each transcript;
+             resolve_registry: the session a live process is in now, when its entry
+             kept an old id (after a clear, a resume or a hand-over); toplevel,
              repo_name: the project a session works in;
              label_rows: the label each session is shown under (a names file, a
              "Name: ..." line the human typed, else its title), with its project;
@@ -510,13 +512,13 @@ def process_alive(pid):
     return True
 
 
-def live_registry(sessions_dir):
-    """{session id: registry entry} for every entry whose process is alive; None with no folder."""
+def registry_entries(sessions_dir):
+    """Every registry entry with a pid and a session id, alive or not; None with no folder."""
     try:
         names = os.listdir(sessions_dir)
     except OSError:
         return None
-    live = {}
+    entries = []
     for name in names:
         if not name.endswith(".json"):
             continue
@@ -528,9 +530,173 @@ def live_registry(sessions_dir):
         if not isinstance(entry, dict):
             continue
         pid, session = entry.get("pid"), entry.get("sessionId")
-        if isinstance(pid, int) and pid > 0 and isinstance(session, str) and process_alive(pid):
-            live[session] = entry
-    return live
+        if isinstance(pid, int) and pid > 0 and isinstance(session, str):
+            entries.append(entry)
+    return entries
+
+
+def live_registry(sessions_dir):
+    """{session id: registry entry} for every entry whose process is alive; None with no folder."""
+    entries = registry_entries(sessions_dir)
+    if entries is None:
+        return None
+    return {entry["sessionId"]: entry for entry in entries if process_alive(entry["pid"])}
+
+
+def registry_named(sessions_dir):
+    """The session ids every registry entry names, live or not."""
+    return set(entry["sessionId"] for entry in registry_entries(sessions_dir) or [])
+
+
+# ---------- which session a live process is in ----------
+# A registry entry can keep an old sessionId while its process has moved on to another session
+# (after a clear, a resume, or a hand-over to a background session). An entry is in doubt when
+# its own transcript is missing, was last written more than RESOLVE_SLACK before the entry's
+# last update (updatedAt, statusUpdatedAt), or is silent for STALE_AFTER while the entry says
+# busy (then (b) takes only a transcript written within STALE_AFTER: one still going). Its
+# current session is then, by the first rule that finds one:
+#   (a) the session its transcript's continued-in records lead to, followed repeatedly;
+#   (b) the most recently written transcript in the same project folder, with the same cwd,
+#       written after the entry's last update and begun after the entry's own transcript's last
+#       write (RESOLVE_SLACK allowed), that no other registry entry claims: a live one (after
+#       this resolution too) or one whose process is gone (its session has ended).
+# Two entries that come to the same session are one: the one whose kind is not the plain
+# terminal (PLAIN_KIND) is kept and the other's pid noted. With nothing found the entry stays.
+
+RESOLVE_SLACK = 300         # seconds a registry update may run ahead of its transcript's last write
+RESOLVE_HOPS = 10           # continued-in records followed at most
+PLAIN_KIND = "interactive"
+CONTINUED = b'"continued-in"'
+HEAD_BYTES = 64 * 1024      # read from a transcript's start for the cwd it began in
+
+
+def entry_updated(entry):
+    """Epoch seconds of a registry entry's last update; None when it gives none."""
+    values = [entry.get(key) for key in ("updatedAt", "statusUpdatedAt")]
+    values = [v / 1000.0 for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return max(values) if values else None
+
+
+def continued_in(path):
+    """The session a transcript says it went on in (its latest continued-in record); None."""
+    try:
+        lines = list(tail_lines(path))
+    except OSError:
+        return None
+    for raw in lines:
+        if CONTINUED not in raw:
+            continue
+        try:
+            entry = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("type") == "continued-in" \
+                and isinstance(entry.get("continuedInSessionId"), str) and entry["continuedInSessionId"]:
+            return entry["continuedInSessionId"]
+    return None
+
+
+def transcript_start(path):
+    """(began, cwds): the time of a transcript's first line that has one (None if none in its
+    first HEAD_BYTES) and the cwds it began and ends in."""
+    found, began = set(), None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(HEAD_BYTES)
+    except OSError:
+        head = b""
+    head = head[:head.rfind(b"\n") + 1] if len(head) == HEAD_BYTES else head
+    began = first_time(head)
+    for raw in head.split(b"\n"):
+        if b'"cwd"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("cwd"), str):
+            found.add(entry["cwd"])
+            break
+    latest = transcript_facts(path)["cwd"]
+    if latest:
+        found.add(latest)
+    return began, found
+
+
+def project_folder(transcripts, mains, session, cwd):
+    """The folder a session's transcripts are in: its own transcript's, else the one the CLI
+    names after the cwd."""
+    if session in mains:
+        return os.path.dirname(mains[session][0])
+    return os.path.join(transcripts, re.sub(r"[^A-Za-z0-9]", "-", cwd)) if cwd and transcripts else None
+
+
+def in_doubt(entry, own, now):
+    """Why a live entry's session is in doubt: "moved" (no transcript, or none written since the
+    entry's last update), "silent" (busy, nothing written for STALE_AFTER); None."""
+    if own is None:
+        return "moved"
+    updated = entry_updated(entry)
+    if updated is not None and own[1] + RESOLVE_SLACK < updated:
+        return "moved"
+    return "silent" if entry.get("status") == "busy" and now - own[1] > STALE_AFTER else None
+
+
+def resolve_registry(registry, mains, transcripts, now, named=()):
+    """{session id: registry entry} with each live entry under the session its process is in
+    now (see above). A moved entry is a copy with "was" (the id it had) and "sessionId" the new
+    one; a kept entry that another came to has "also_pids". registry may be None. named holds
+    the session ids of every registry entry, live or not (registry_named)."""
+    if not registry:
+        return registry
+    moved = {}
+    for session, entry in registry.items():
+        if not in_doubt(entry, mains.get(session), now):
+            continue
+        current, hops = session, 0
+        while current in mains and hops < RESOLVE_HOPS:
+            following = continued_in(mains[current][0])
+            if not following or following == current or following not in mains:
+                break
+            current, hops = following, hops + 1
+        if current != session:
+            moved[session] = current
+    claimed = set(registry) | set(moved.values()) | set(named)
+    doubtful = [s for s, e in registry.items() if s not in moved and in_doubt(e, mains.get(s), now)]
+    doubtful.sort(key=lambda s: -(entry_updated(registry[s]) or 0))
+    for session in doubtful:
+        entry = registry[session]
+        cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) else ""
+        folder = project_folder(transcripts, mains, session, cwd)
+        stopped = mains[session][1] - RESOLVE_SLACK if session in mains else None
+        recent = now - STALE_AFTER if in_doubt(entry, mains.get(session), now) == "silent" else 0
+        candidates = sorted(((mtime, other) for other, (path, mtime) in mains.items()
+                             if other not in claimed and mtime > max(entry_updated(entry) or 0, recent)
+                             and (stopped is None or mtime > stopped + RESOLVE_SLACK)
+                             and os.path.dirname(path) == folder),
+                            reverse=True)
+        for _, other in candidates:
+            began, cwds = transcript_start(mains[other][0])
+            if cwd and cwd in cwds and (stopped is None or (began is not None and began >= stopped)):
+                moved[session] = other
+                claimed.add(other)
+                break
+    resolved = {}
+    for session, entry in registry.items():
+        current = moved.get(session, session)
+        if current != session:
+            entry = dict(entry, sessionId=current, was=session)
+            entry.pop("name", None)         # the name was the old session's
+        if current in resolved:
+            kept, other = resolved[current], entry
+            if kept.get("kind") == PLAIN_KIND and other.get("kind") != PLAIN_KIND:
+                kept, other = other, kept
+            kept = dict(kept, also_pids=kept.get("also_pids", []) + [other.get("pid")] + other.get("also_pids", []))
+            if other.get("was") and not kept.get("was"):
+                kept["was"] = other["was"]
+            entry = kept
+        resolved[current] = entry
+    return resolved
 
 
 def session_row(session_id, transcript, entry, now):
@@ -555,6 +721,8 @@ def session_row(session_id, transcript, entry, now):
            "recap_age": now - facts["recap"][1] if facts["recap"] and facts["recap"][1] else None,
            "cwd": facts["cwd"] or text(entry.get("cwd")), "up": millis(entry.get("startedAt")),
            "transcript_title": facts["custom_title"] or facts["ai_title"] or ""}
+    row["was"] = text(entry.get("was"))
+    row["also_pids"] = [pid for pid in entry.get("also_pids") or [] if isinstance(pid, int)]
     bridge = text(entry.get("bridgeSessionId"))
     row["link"] = REMOTE_PAGE + bridge if REMOTE_ID.match(bridge) else ""
     row["stale"] = row["status"] == "busy" and row["age"] is not None and row["age"] > STALE_AFTER
@@ -609,8 +777,8 @@ def running_sessions(transcripts, sessions_dir, window, now):
     transcript (or a subagent's) was written within window seconds; its subagents written within
     the window are in row["subs"]. Most recently written first. rows is None with no transcripts
     folder and no registry."""
-    registry = live_registry(sessions_dir)
     mains, every_sub, found = session_files(transcripts)
+    registry = resolve_registry(live_registry(sessions_dir), mains, transcripts, now, registry_named(sessions_dir))
     subs = {}
     for session, files in every_sub.items():
         recent = [(path, mtime) for path, mtime in files if now - mtime <= window]
@@ -636,7 +804,8 @@ def running_sessions(transcripts, sessions_dir, window, now):
 # The label a session is shown under, on the board and in the team report. The first of:
 #   file   REPORT_NAMES_FILE (default ${XDG_CONFIG_HOME:-~/.config}/agent-harness/session-names.tsv):
 #          lines "SESSION-ID-PREFIX<TAB>LABEL", "#" comments and blank lines allowed, a prefix of
-#          at least NAME_PREFIX_MIN characters; the longest prefix that matches wins
+#          at least NAME_PREFIX_MIN characters; the longest prefix that matches wins. A session
+#          its process moved to (resolve_registry) also matches by the id it had
 #   typed  the latest "Name: ..." (at most NAME_MAX characters) that the human typed as, or as
 #          the first line of, a message in the session
 #   title  the session's title (the CLI's own, which goes stale)
@@ -754,7 +923,8 @@ def label_rows(rows, transcripts):
             seen[session] = {"path": transcripts[session][0], "offset": offset, "name": typed}
             if typed:
                 name, source = typed, "typed"
-        matches = [(len(prefix), label) for prefix, label in names if session.startswith(prefix)]
+        matches = [(len(prefix), label) for prefix, label in names
+                   if any(id_ and id_.startswith(prefix) for id_ in (session, row.get("was")))]
         if matches:
             name, source = max(matches)[1], "file"
         name = name or " ".join(clean(row["title"]).split()) or session[:8]

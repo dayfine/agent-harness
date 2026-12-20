@@ -582,8 +582,8 @@ def gather(opts, now):
     start, rule, notes = now - opts.hours * 3600, rules(), []
     quota = [window for window in quota_windows(now) if window["state"] != "unknown"]
     transcripts, sessions_dir = session_dirs()
-    registry = live_registry(sessions_dir)
     mains, subs, found = session_files(transcripts)
+    registry = resolve_registry(live_registry(sessions_dir), mains, transcripts, now, registry_named(sessions_dir))
     chosen = dict.fromkeys(registry or {}, False)       # session id -> it has ended
     if registry is None and not found:
         notes.append("no transcripts folder and no session registry: there is nothing to report on")
@@ -669,6 +669,10 @@ def state_line(report):
             parts.append("up " + age(row["up"]))
         if report["silent"] is not None:
             parts.append("last write %s ago" % age(report["silent"]))
+    if row["was"]:
+        parts.append("was %s" % row["was"][:8])
+    if row["also_pids"]:
+        parts.append("also pid %s" % ", ".join(str(pid) for pid in row["also_pids"]))
     places = ["%s %s" % place for place in report["places"][:PLACES_SHOWN]]
     more = len(report["places"]) - PLACES_SHOWN
     return ", ".join(parts) + ("; " + ", ".join(places) + (" and %d more" % more if more > 0 else "") if places else "")

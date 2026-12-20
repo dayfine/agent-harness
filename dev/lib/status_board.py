@@ -348,7 +348,9 @@ def screen(board, opts, now):
             add("    %s %s  %s %s" % (context_cells(row, board["budget"]), cell(age(row["age"]), 6, True),
                                       cell(status_cell(row), 11), row.get("label") or row["title"]))
             where = [row["project"], row["branch"], "main(bg)" if row["kind"] == "bg" else "main",
-                     "PR#%d" % row["pr"] if row["pr"] else "", "agents:%d" % row["pending"] if row["pending"] else ""]
+                     "PR#%d" % row["pr"] if row["pr"] else "", "agents:%d" % row["pending"] if row["pending"] else "",
+                     "was %s" % row["was"][:8] if row["was"] else "",
+                     "also pid %s" % ",".join(str(pid) for pid in row["also_pids"]) if row["also_pids"] else ""]
             add(DETAIL + "  ".join(x for x in where if x), "dim")
             if row["recap"]:
                 add("%srecap %s ago: %s" % (DETAIL, age(row["recap_age"]), clip(row["recap"], RECAP_CHARS)), "dim")

@@ -896,5 +896,81 @@ is "no log: exit 0" "$RC" 0
 has "no log: the line ends with the counts" "$OUT" "tokens; $COUNTS"
 hasnt "and there is no quota line" "$OUT" "quota"
 
+# ---- which session a live process is in ----
+# Made-up entries whose process moved on: one by a chain of continued-in records, one (busy and
+# silent) to the newest transcript of its folder and cwd that nobody claims, two that come to one
+# session, and one with nowhere to go.
+python3 - "$T" "$NOW" <<'EOF'
+import json, os, sys, time
+T, NOW = sys.argv[1], int(sys.argv[2])
+folder = os.path.join(T, "tr-moved", "-p-beta")
+os.makedirs(folder, exist_ok=True)
+
+
+def transcript(session, began, written, title=None, cwd=T + "/beta", then=None):
+    stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+    lines = [{"type": "user", "timestamp": stamp(began), "cwd": cwd, "sessionId": session,
+              "message": {"role": "user", "content": "A made-up prompt."}}]
+    if title:
+        lines.append({"type": "ai-title", "aiTitle": title, "sessionId": session})
+    lines.append({"type": "assistant", "timestamp": stamp(written), "cwd": cwd, "sessionId": session,
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": "Made up."}],
+                              "usage": {"input_tokens": 1000, "output_tokens": 10}}})
+    if then:
+        lines.append({"type": "continued-in", "timestamp": stamp(written), "sessionId": session,
+                      "continuedInSessionId": then})
+    path = os.path.join(folder, session + ".jsonl")
+    with open(path, "w") as f:
+        f.write("".join(json.dumps(line) + "\n" for line in lines))
+    os.utime(path, (NOW - written, NOW - written))
+
+
+transcript("movd0001-aaaa", 9000, 3000, "Chain start", then="movd0002-aaaa")
+transcript("movd0002-aaaa", 3000, 2000, "Chain middle", then="movd0003-aaaa")
+transcript("movd0003-aaaa", 2000, 100, "Chain end")
+transcript("movd0010-bbbb", 9000, 7000, "Old backtest")
+transcript("movd0011-bbbb", 5000, 60, "New backtest")
+transcript("movd0012-bbbb", 4000, 30, "Elsewhere", cwd=T + "/alpha")
+transcript("movd0013-cccc", 4000, 20, "Claimed one")
+transcript("movd0014-bbbb", 8000, 40, "Began too early")
+transcript("movd0020-dddd", 9000, 3000, "Handed over", then="movd0021-dddd")
+transcript("movd0021-dddd", 3000, 50, "Background half")
+transcript("movd0030-ffff", 9000, 3000, "Nowhere to go")
+EOF
+mkdir -p "$T/sessions-moved"
+# moved_entry <file> <session> <kind> <status> <seconds since its last update> [<data after the JSON>]
+moved_entry() {
+  printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "name": "registry name of %s", "kind": "%s", "status": "%s", "updatedAt": %s, "statusUpdatedAt": %s, "startedAt": %s}%s\n' \
+    "$$" "$2" "$T/beta" "$2" "$3" "$4" "$(( (NOW - $5) * 1000 ))" "$(( (NOW - $5) * 1000 ))" "$(( (NOW - 20000) * 1000 ))" "${6:-}" \
+    > "$T/sessions-moved/$1.json"
+}
+moved_entry a movd0001-aaaa interactive idle 600
+moved_entry b movd0010-bbbb bg busy 7200 ' trailing junk {"x": 1}'
+moved_entry c movd0013-cccc interactive busy 20
+moved_entry d movd0020-dddd interactive idle 600
+moved_entry e movd0021-dddd bg busy 50
+moved_entry f movd0030-ffff interactive idle 600
+printf 'movd0010\tNightly backtest\n' > "$T/moved-names.tsv"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
+  REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$R" --config "$T/board.conf" --no-gh
+has "continued-in records are followed to the end of the chain" "$(block "Chain end")" "was movd0001"
+hasnt "the registry's old name is not the label" "$OUT" "registry name of movd0001"
+hasnt "nor is the middle of the chain a session" "$OUT" "Chain middle"
+has "busy and silent: the newest unclaimed transcript of its folder and cwd, named by the old id" \
+  "$(block "Nightly backtest")" "was movd0010"
+hasnt "so it is not stale" "$(block "Nightly backtest")" "STALE"
+hasnt "not one with another cwd" "$OUT" "Elsewhere"
+hasnt "nor one begun before the old one stopped" "$OUT" "Began too early"
+is "a transcript a live entry claims stays its own" "$(printf '%s\n' "$OUT" | grep -c "^[A-Z][A-Z -]*   beta · registry name of movd0013")" 1
+is "two entries that come to one session are one row" "$(printf '%s\n' "$OUT" | grep -c "^[A-Z][A-Z -]*   beta · registry name of movd0021")" 1
+has "the background entry is kept" "$(block "registry name of movd0021")" "state     bg, busy 50s"
+has "with the id it had and the other pid" "$(block "registry name of movd0021")" "was movd0020, also pid $$"
+has "nothing to resolve to: as before" "$(block "registry name of movd0030")" "state     interactive, idle 10m"
+hasnt "and no was" "$(block "registry name of movd0030")" "was movd"
+has "six entries, five sessions" "$(printf '%s\n' "$OUT" | head -1)" "5 session(s)"
+run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
+  REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
+has "the board resolves them the same way" "$OUT" "was movd0010"
+
 echo "team-report: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
