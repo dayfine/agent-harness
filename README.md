@@ -30,7 +30,7 @@ your project.
     standing-rules.md          — the block every dispatched agent definition carries
     long-chain-ownership.md    — scripts wait, agents decide: runner, handoff, CI waits, budgets
     memory-consolidation.md    — "dreaming": curate the memory store on a churn-adaptive cadence; cross-repo tiers
-    scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking; agents read verdicts
+    scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking, untrusted cheaper tier; agents read verdicts
     ramp-up-brief.md           — the one-page brief a new problem class needs before its first probe on a scarce device
   standing-rules.conf          — which agents must carry which standing-rules roles
 .claude/skills/

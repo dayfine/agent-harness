@@ -43,6 +43,7 @@ passes, set `status: checked`: only then does the brief cover its targets.
 ## Keeping it true
 
 - A cheaper tier that passed where the scarce verifier failed is untrusted: correct part 2 before the next probe.
+  When gate rule G7 marks a tier untrusted, update that tier's `Predicts above:` line in the same change.
 - When the graded number changes, update part 5 in the same change.
 - After a streak stop on a class with no brief (an exempt kind, or G6 off),
   the re-plan must be the brief: write it, then name it in the `replan` note.

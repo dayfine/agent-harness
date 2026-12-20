@@ -404,6 +404,164 @@ check "a relative SCARCE_BRIEF_DIR starts at the worktree's top folder" '[ "$RC"
 sr check --target beta-backtest-1 --kind verification
 check "and a target outside its briefs is still refused" '[ "$RC" -eq 3 ] && out_has "\[G6\]"'
 
+echo "scarce-run: G7 untrusted tier"
+tier() { sr tier --target "$1" --tier "$2" --result "$3" --case "${4:-the door opens from the left}"; }
+kind() { # target, kind: the gate alone
+  sr check --target "$1" --kind "$2"
+  [ "$RC" -eq 0 ]
+}
+new g7 "SCARCE_STREAK_LIMIT=9"
+fails cp-1 door 2
+probe cp-1
+check "no tier line: scarce fails alone refuse nothing" '[ "$RC" -eq 0 ] && ! out_has "G7"'
+sr status
+check "no tier line: status says nothing about a tier" '! out_has "tier"'
+tier cp-1 sim pass
+check "tier: one ledger line, the tier in kind and the case in note" '[ "$RC" -eq 0 ] && out_has "^tier recorded: sim pass on cp-1" && [ "$(events tier)" -eq 1 ] && [ "$(field tier 5)" = cp-1 ] && [ "$(field tier 6)" = sim ] && [ "$(field tier 7)" = pass ] && [ "$(field tier 15)" = "case: the door opens from the left" ]'
+check "tier: the header and the 15 fields are kept" 'fields_ok && [ "$(head -1 "$LEDGER")" = "$HEADER" ]'
+probe cp-1
+check "scarce fails before the tier's pass do not count" '[ "$RC" -eq 0 ]'
+fails cp-1 door
+probe cp-1
+check "a tier pass, then one scarce fail: allowed" '[ "$RC" -eq 0 ] && ! out_has "G7"'
+fails cp-1 door
+check "the verdict of the second fail says the tier is untrusted" 'out_has "^target cp-1: .*Tier sim UNTRUSTED \[G7\]: baseline and recording runs only"'
+probe cp-1
+check "a tier pass, then two scarce fails: a probe is refused, exit 3" '[ "$RC" -eq 3 ] && out_has "^refused \[G7\] cp-1: tier sim is UNTRUSTED: it passed cp-1 (case: the door opens from the left), and the scarce verifier then failed cp-1 2 times in a row"'
+check "the refusal says what clears it and what is still allowed" 'out_has "tier --target cp-1 --tier sim --result fail" && out_has "Baseline and recording runs are allowed meanwhile" && out_has "SCARCE_RUN_HUMAN=1 sh dev/lib/scarce-run.sh tier --target cp-1 --tier sim --trust"'
+check "a verification is refused too" '! kind cp-1 verification && [ "$RC" -eq 3 ] && out_has "\[G7\] cp-1: .* a verification run"'
+check "a baseline is allowed" 'kind cp-1 baseline'
+check "a recording is allowed" 'kind cp-1 recording'
+opened=$(events open)
+sr run --target cp-1 --kind verification -- true
+check "run is refused as check is, and opens nothing" '[ "$RC" -eq 3 ] && out_has "\[G7\]" && [ "$(events open)" -eq "$opened" ]'
+sr run --target cp-1 --kind recording -- true
+check "a recording run goes through" '[ "$(events open)" -eq $((opened + 1)) ]'
+tier cp-1 sim pass
+fails cp-1 door
+check "a scarce pass clears it, and the count starts again" 'allowed cp-1'
+fails cp-1 door
+sr status
+check "status: the target's row and one line for the tier" 'out_has "^cp-1 .* baseline or recording only (tier sim untrusted)$" && out_has "^tier sim is UNTRUSTED: it passed cp-1 .* Clear: reproduce the failure in tier sim"'
+check "with no brief, another target is not affected" 'allowed cp-2'
+tier cp-1 sim pass "the door, once more"
+check "one more tier pass does not clear it" '[ "$RC" -eq 0 ] && out_has "Tier sim UNTRUSTED" && ! allowed cp-1 && out_has "(case: the door, once more)"'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+sr unpark --target cp-1 --note "the human looked at the bench"
+check "unpark does not clear it" '[ "$RC" -eq 0 ] && ! allowed cp-1 && out_has "\[G7\]"'
+lines=$(events tier)
+sr tier --target cp-1 --tier sim --trust --note "the bench was miswired, not the tier"
+check "--trust without SCARCE_RUN_HUMAN=1: exit 3, nothing recorded" '[ "$RC" -eq 3 ] && out_has "the human.s decision" && [ "$(events tier)" -eq "$lines" ]'
+check "and the tier stays untrusted" '! allowed cp-1'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+sr tier --target cp-1 --tier sim --trust
+check "--trust needs --note" '[ "$RC" -eq 4 ] && [ "$(events tier)" -eq "$lines" ]'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+sr tier --target cp-1 --tier sim --trust --note "the bench was miswired, not the tier"
+check "--trust by the human: recorded in the ledger" '[ "$RC" -eq 0 ] && [ "$(field tier 7)" = trust ] && [ "$(field tier 15)" = "the bench was miswired, not the tier" ] && fields_ok'
+check "and it clears the tier" 'allowed cp-1 && ! out_has "UNTRUSTED"'
+sr tier --target cp-1 --tier sim --result maybe
+check "tier: --result is pass or fail" '[ "$RC" -eq 4 ]'
+sr tier --target cp-1 --result pass
+check "tier: --tier is required" '[ "$RC" -eq 4 ]'
+sr tier --target cp-1 --tier sim --trust --result pass --note "both"
+check "tier: --trust does not go with --result" '[ "$RC" -eq 4 ]'
+sr tier --help
+check "tier: --help" '[ "$RC" -eq 0 ] && out_has "scarce-run.sh tier "'
+
+new g7-clear "SCARCE_STREAK_LIMIT=9"
+tier cp-1 sim pass
+fails cp-1 door 2
+check "untrusted before the tier reproduces the failure" '! allowed cp-1'
+tier cp-1 sim fail
+check "a tier fail (it reproduces the failure) clears it" '[ "$RC" -eq 0 ] && ! out_has "UNTRUSTED" && allowed cp-1'
+tier cp-1 sim pass
+check "the tier passes again after the fix: nothing is refused" 'allowed cp-1'
+fails cp-1 door
+check "then one scarce fail: allowed" 'allowed cp-1'
+fails cp-1 door
+check "then a second one: untrusted again" '! allowed cp-1 && out_has "\[G7\]"'
+
+new g7-reset "SCARCE_STREAK_LIMIT=9"
+tier cp-1 sim pass
+fails cp-1 door
+passes cp-1
+fails cp-1 door
+check "a scarce pass in between resets the count" 'allowed cp-1 && ! out_has "G7"'
+fails cp-1 door
+check "two fails in a row after that pass: refused" '! allowed cp-1 && out_has "\[G7\]"'
+
+new g7-aborted "SCARCE_STREAK_LIMIT=9"
+tier cp-1 sim pass
+fails cp-1 door
+for _ in 1 2; do
+  printf 'cp-1\taborted\t\t\tdevice busy\n' > "$D/results"
+  sr run --target cp-1 --kind verification -- true
+done
+check "aborted trials are not counted" '[ "$(events trial)" -eq 3 ] && allowed cp-1'
+fails cp-1 door
+check "and they do not reset the count" '! allowed cp-1 && out_has "\[G7\]"'
+
+new g7-two "SCARCE_STREAK_LIMIT=9"
+tier cp-1 sim pass
+fails cp-1 door
+tier cp-1 replay pass "the recorded walk replays"
+fails cp-1 door
+check "two tiers: only the one with two fails after its pass is untrusted" '! allowed cp-1 && out_has "tier sim is UNTRUSTED" && ! out_has "tier replay"'
+tier cp-1 sim fail
+check "clearing one tier leaves the other its own count" 'allowed cp-1'
+fails cp-1 door
+check "the other tier is untrusted after its own second fail" '! allowed cp-1 && out_has "tier replay is UNTRUSTED: it passed cp-1 (case: the recorded walk replays)" && ! out_has "tier sim"'
+tier cp-2 replay pass
+check "a tier is tracked per target" 'allowed cp-2'
+
+new g7-limit "SCARCE_STREAK_LIMIT=9" "SCARCE_TIER_FAILS=1"
+tier cp-1 sim pass
+fails cp-1 door
+check "SCARCE_TIER_FAILS sets the count" '! allowed cp-1 && out_has "failed cp-1 1 times in a row"'
+new g7-zero "SCARCE_TIER_FAILS=0"
+sr status
+check "SCARCE_TIER_FAILS must be 1 or more" '[ "$RC" -eq 4 ]'
+
+new g7-class "SCARCE_STREAK_LIMIT=9" "SCARCE_BRIEF_DIR='$T/g7-class/briefs'" "SCARCE_BRIEF_EXEMPT='
+^legacy-
+'"
+brief alpha-walk 'alpha-walk-*'
+brief beta-backtest 'beta-backtest-*'
+tier alpha-walk-1 sim pass
+fails alpha-walk-1 door 2
+probe alpha-walk-2
+check "class scope: a sibling target that the same brief covers is refused" '[ "$RC" -eq 3 ] && out_has "^refused \[G7\] alpha-walk-2: tier sim is UNTRUSTED: it passed alpha-walk-1 .* (the same class, alpha-walk)" && ! out_has "G6"'
+check "class scope: the sibling's baseline is allowed" 'kind alpha-walk-2 baseline'
+probe beta-backtest-1
+check "class scope: a target of another brief is not affected" '[ "$RC" -eq 0 ]'
+sr status --target alpha-walk-2
+check "status: the sibling's row and the tier's line" 'out_has "^alpha-walk-2 .* alpha-walk  *baseline or recording only (tier sim untrusted)$" && out_has "^tier sim is UNTRUSTED: it passed alpha-walk-1 "'
+sr status --target beta-backtest-1
+check "status: no tier line for a class it does not reach" '! out_has "UNTRUSTED"'
+tier legacy-7 sim pass
+fails legacy-7 door 2
+check "an exempt target has no class: only that target is refused" '! allowed legacy-7 && out_has "\[G7\] legacy-7: " && allowed legacy-8'
+tier alpha-walk-1 sim fail
+probe alpha-walk-2
+check "class scope: the tier's fail clears the whole class" '[ "$RC" -eq 0 ]'
+
+new g7-older "SCARCE_RATE_WINDOW=4"
+passes cp-1 2
+tier cp-1 sim fail
+tier cp-1 sim pass
+passes cp-1
+sr status --target cp-1
+check "tier lines do not touch the pass run, the rate or acceptance" 'out_has "^cp-1  *open  *0/3  *0/1  *100% (3/3)  *yes  *no  *-$"'
+fails cp-2 walk 2
+tier cp-2 sim fail
+fails cp-2 walk
+sr check --target cp-2 --kind verification
+check "tier lines do not touch the streak: G2 stops as before" '[ "$RC" -eq 3 ] && out_has "\[G2\] cp-2 is STOPPED (streak 3/3 at walk" && ! out_has "G7"'
+tier cp-3 sim pass
+sr status
+check "status lists a target that has only a tier line" '[ "$RC" -eq 0 ] && out_has "^cp-3  *open  *0/3 "'
+
 echo "scarce-run: where the ledger and the config are"
 D="$T/default"
 mkdir -p "$D"

@@ -24,6 +24,7 @@ SCARCE_REPLAN_LIMIT=1   # re-plans a target may use before its next stop parks i
 SCARCE_ACCEPT_PASSES=3  # passes in a row that accept a target
 SCARCE_RATE_WINDOW=10   # trials in the pass-rate window
 SCARCE_RATE_FLOOR=80    # percent; an accepted target under it is reported as reopened
+SCARCE_TIER_FAILS=2     # scarce fails in a row, after a cheaper tier passed, that mark the tier untrusted (G7)
 SCARCE_RUN_TIMEOUT=0    # seconds before `run` stops the command; 0 is no limit
 
 # Optional: the command that turns a finished launch into trials. It runs
