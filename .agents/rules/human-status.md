@@ -15,7 +15,14 @@ spends agent tokens.
   kept in an attention file that the board lists until it is resolved.
 
 `dev/lib/team-report.sh` is the stand-up over the last day: each session's
-goal, evidence, cost and a verdict; `--send` pushes its digest as `info`.
+goal, evidence, cost and a verdict; `--send` pushes its digest as `info`
+(on Discord a summary and a card per session).
+
+A session is shown under a name the human can recognize, on the board and in
+the report: the label that `session-names.tsv` (in `~/.config/agent-harness/`,
+lines `SESSION-ID-PREFIX<TAB>LABEL`) gives its id, else the latest `Name: ...`
+line the human typed in the session, else its title. `team-report.sh names`
+lists the live sessions with their ids, to fill the file from.
 
 Setup of the webhook, the phone and the hook: `docs/notify-setup.md`.
 

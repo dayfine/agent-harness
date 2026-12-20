@@ -252,6 +252,23 @@ is "project is the repo of cwd" "$(printf '%s' "$line" | cut -f 5)" alpha
 has "message is flattened" "$line" "Needs your permission to run a command"
 is "message is cut to 200 characters" "$(printf '%s' "$line" | cut -f 6 | awk '{ print length($0) }')" 200
 has "the hook pushes it" "$(cat "$FAKE/curl.body")" "[needs you] alpha: Needs your permission"
+hasnt "with no registry entry there is no link" "$line" "claude.ai"
+# Remote Control: the session's registry entry names its page (with data after the JSON object,
+# as the CLI may leave it); an id that is not one gives no link.
+mkdir -p "$T/reg"
+printf '{"pid": 1, "sessionId": "s-link", "bridgeSessionId": "session_MadeUp0002"}\n{"left": "over"}\n' > "$T/reg/1.json"
+printf '{"pid": 2, "sessionId": "s-odd", "bridgeSessionId": "session_../made/up"}\n' > "$T/reg/2.json"
+printf 'not json\n' > "$T/reg/3.json"
+for s in s-link s-odd; do
+  printf '{"session_id": "%s", "cwd": "%s", "hook_event_name": "Notification", "message": "Waiting for you", "notification_type": "idle_prompt"}\n' "$s" "$hook_cwd" > "$T/link.json"
+  run NOTIFY_NOW=$BASE NOTIFY_DISCORD_WEBHOOK_URL="$URL" NOTIFY_SESSIONS_DIR="$T/reg" sh "$N" hook < "$T/link.json"
+  if [ "$s" = s-link ]; then
+    if content_is "[needs you] alpha: Waiting for you · https://claude.ai/code/session_MadeUp0002"; then ok "the push ends with the session's Remote Control page"; else bad "hook link" "$(cat "$FAKE/curl.body")"; fi
+    has "and so does the open item" "$(awk -F '\t' '$2 == "open" && $3 == "session:s-link"' "$ATTN")" "Waiting for you · https://claude.ai/code/session_MadeUp0002"
+  else
+    if content_is "[needs you] alpha: Waiting for you"; then ok "an id that is not one: nothing is appended"; else bad "hook bad id" "$(cat "$FAKE/curl.body")"; fi
+  fi
+done
 
 before=$(wc -l < "$ATTN")
 sed 's/"Notification"/"PreToolUse"/' "$T/notification.json" > "$T/other.json"
@@ -278,6 +295,69 @@ if command -v jq >/dev/null 2>&1; then
   run NOTIFY_PYTHON=no-such-python sh "$N" hook < "$T/junk"
   is "junk through jq: exit 0" "$RC" 0
 fi
+
+echo "notify: --discord-json"
+# same_json FILE: the last posted body is the JSON of FILE
+same_json() { python3 -c 'import json, sys
+sys.exit(0 if json.load(open(sys.argv[1])) == json.load(open(sys.argv[2])) else 1)' "$FAKE/curl.body" "$1"; }
+# write_json PYTHON-EXPRESSION: the file that --discord-json names
+write_json() { python3 -c 'import json, sys
+json.dump(eval(sys.argv[2]), open(sys.argv[1], "w"))' "$T/embeds.json" "$1"; }
+dj() {
+  key=$1
+  shift
+  run NOTIFY_NOW=$BASE NOTIFY_DISCORD_WEBHOOK_URL="$URL" NOTIFY_DESKTOP=all "$@" sh "$N" send --kind info \
+    --project alpha --key "$key" --discord-json "$T/embeds.json" "the short line"
+}
+cat > "$T/embeds.json" <<'JSON'
+{"embeds": [{"title": "Report", "description": "**3** sessions", "color": 5763719,
+  "fields": [{"name": "Calls", "value": "`12`", "inline": true}]}],
+ "allowed_mentions": {"parse": []}}
+JSON
+dj j1
+has "sent" "$OUT" "sent by discord, desktop"
+if same_json "$T/embeds.json"; then ok "the body posted is the file"; else bad "json body" "$(cat "$FAKE/curl.body")"; fi
+has "the desktop sink gets the text" "$(cat "$FAKE/osascript.args")" "the short line"
+has "the attention file gets the text" "$(awk -F '\t' '$3 == "j1"' "$ATTN")" "the short line"
+hasnt "and none of the JSON" "$(cat "$ATTN")" "embeds"
+is "nothing on stderr" "$ERR" ""
+before=$(calls curl)
+dj j1
+is "dedupe is by the key, as with a text" "$(calls curl)" "$before"
+write_json '{"embeds": [{"title": "T"}]}'
+dj j2
+is "a file with no allowed_mentions is posted with none allowed" "$(mentions)" '{"parse": []}'
+# fallback NAME WHY: the file in place is refused, the plain line is posted, stderr says why
+FB=0
+fallback() {
+  FB=$((FB + 1))
+  dj "fb-$FB"
+  if content_is "[info] alpha: the short line"; then ok "$1: the plain text is posted"; else bad "$1" "$(cat "$FAKE/curl.body")"; fi
+  has "$1: stderr says why" "$ERR" "--discord-json not used ($2"
+  has "$1: still sent" "$OUT" "sent by discord"
+}
+printf '{"embeds": [' > "$T/embeds.json"
+fallback "a file that does not parse" "it does not parse as JSON"
+rm -f "$T/embeds.json"
+fallback "a missing file" "it does not parse as JSON"
+write_json '{"embeds": [{"title": "T"}], "tts": True}'
+fallback "a key outside the four" "it has the key tts"
+write_json '{"allowed_mentions": {}}'
+fallback "no content and no embed" "it has no content and no embed"
+write_json '{"embeds": [{"title": "T"}] * 11}'
+fallback "11 embeds" "embeds is not a list of at most 10"
+write_json '{"embeds": [{"title": "T" * 257}]}'
+fallback "a long title" "embed 1 title has 257 characters, over 256"
+write_json '{"embeds": [{"fields": [{"name": "n", "value": "v" * 1025}]}]}'
+fallback "a long field value" "embed 1 field value has 1025 characters, over 1024"
+write_json '{"embeds": [{"fields": [{"name": "n", "value": ""}]}]}'
+fallback "an empty field value" "embed 1 field value is empty"
+write_json '{"embeds": [{"description": "d" * 3001}, {"description": "d" * 3000}]}'
+fallback "over 6,000 characters in all" "its embeds have 6001 characters, over 6000"
+write_json '{"embeds": [{"description": "d" * 3000}, {"description": "d" * 3000}], "allowed_mentions": {"parse": []}}'
+dj j3
+if same_json "$T/embeds.json"; then ok "exactly 6,000 characters pass"; else bad "6,000" "$ERR"; fi
+run sh "$N" send --kind info --discord-json; is "--discord-json with no file is a usage error" "$RC" 4
 
 echo "notify: the webhook URL stays secret"
 printf '%s\n' "$FILE_URL" > "$HOOK_FILE"

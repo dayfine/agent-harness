@@ -34,6 +34,8 @@
 #         sessions   live_registry, session_files, session_row, subagent_row, running_sessions:
 #                    the live registry and the last 256 KB of each transcript; toplevel,
 #                    repo_name: the project a session works in;
+#                    label_rows: the label each session is shown under (a names file, a
+#                    "Name: ..." line the human typed, else its title), with its project;
 #                    window_start, entries_from: the lines of a transcript written since a
 #                    moment, read from its end with a byte cap
 #
@@ -41,13 +43,14 @@
 #   BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
 #   BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB
 #   BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT
+# and REPORT_NAMES_FILE, the file that gives sessions their names (see "session names" below).
 #
 # The registry and transcript formats are not a documented interface and may change: every
 # field is read as optional.
 
 BOARD_VARS="BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
 BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB
-BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT"
+BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT REPORT_NAMES_FILE"
 
 agent_sessions_conf() {
   prog=$1
@@ -339,13 +342,21 @@ def quota_rows(path, now):
 
 
 def quota_window(name, kind, length, rows, now, critical_hours, critical_pct):
-    """One window from its newest reading; quota_windows() says what the keys are."""
+    """One window from its readings; quota_windows() says what the keys are. Several sessions
+    write the log, each the reading of its own last call, so an idle one writes an old, lower
+    percentage between fresh rows. Inside one window the percentage only rises: the window is
+    the one with the latest reset time, a row of it counts as the highest reading up to it, and
+    used is the highest of all. How fresh the reading is comes from the newest row's time."""
     points = [(row["epoch"], row[kind + "_pct"], row[kind + "_resets"]) for row in rows
               if row.get(kind + "_pct") is not None and row.get(kind + "_resets") is not None]
     window = {"name": name, "state": "unknown", "length": length}
     if not points:
         return window
-    read, used, resets = points[-1]
+    read, resets, inside = points[-1][0], max(p[2] for p in points), []
+    for when, pct, reset in points:
+        if abs(reset - resets) <= QUOTA_SAME_RESET:
+            inside.append((when, max(pct, inside[-1][1] if inside else pct)))
+    used = inside[-1][1]
     start = resets - length
     window.update(used=used, resets=resets, start=start, read=read, age=now - read, reset=resets <= now,
                   elapsed=min(1.0, max(0.0, (now - start) / length)), pace=None, recent=None, end=None,
@@ -359,8 +370,8 @@ def quota_window(name, kind, length, rows, now, critical_hours, critical_pct):
     if read - start >= QUOTA_SPAN:
         window["pace"] = used / ((read - start) / 3600.0)
     # The recent pace is measured inside this window only: a row from before a reset is left out.
-    first = next(p for p in points if p[0] >= read - QUOTA_RECENT and abs(p[2] - resets) <= QUOTA_SAME_RESET)
-    if read - first[0] >= QUOTA_SPAN:
+    first = next((p for p in inside if p[0] >= read - QUOTA_RECENT), None)
+    if first and read - first[0] >= QUOTA_SPAN:
         window["recent"] = max(0.0, used - first[1]) / ((read - first[0]) / 3600.0)
     for pace, end in (("pace", "end"), ("recent", "recent_end")):
         if window[pace]:
@@ -388,8 +399,8 @@ def quota_windows(now):
       fast      at that pace, 100% comes before the reset
       critical  100% comes within BOARD_QUOTA_CRITICAL_HOURS (12) and before the reset, at
                 that pace or at the last hour's; or used is at or above BOARD_QUOTA_CRITICAL_PCT (90)
-    With a reading: used (percent), resets and start (epoch; start is resets - length), read
-    (when the reading was logged) and age, elapsed (the share of the window that has passed,
+    With a reading: used (percent, the highest reading of the window), resets and start (epoch; start is resets - length), read
+    (when the newest row was logged) and age, elapsed (the share of the window that has passed,
     0-1), pace and recent (percent per hour over the whole window so far, and over the rows of
     the last hour; each needs QUOTA_SPAN behind it and is None before that), end and
     recent_end (when 100% comes at each pace; None when never), and out with by: the projected
@@ -469,7 +480,8 @@ def quota_brief(window, now):
 #   transcripts  <dir>/<project>/<session>.jsonl, and a session's subagents in
 #                <dir>/<project>/<session>/subagents/agent-<id>.jsonl (+ agent-<id>.meta.json)
 #   registry     <dir>/<pid>.json, one per running session: pid, sessionId, cwd, name, kind,
-#                status (busy, idle, shell), statusUpdatedAt and startedAt in epoch milliseconds
+#                status (busy, idle, shell), statusUpdatedAt and startedAt in epoch milliseconds,
+#                bridgeSessionId when Remote Control is on; data may follow the JSON object
 
 TAIL_BYTES = 256 * 1024     # how much of a transcript's end is read
 STALE_AFTER = 3600          # a busy session with no write for this long is marked STALE
@@ -478,6 +490,11 @@ USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_t
 WANTED = {"cwd": b'"cwd"', "branch": b'"gitBranch"', "context": b'"usage"', "custom_title": b'"customTitle"',
           "ai_title": b'"aiTitle"', "agent_name": b'"agentName"', "recap": b'"away_summary"',
           "pr": b'"pr-link"', "pending": b'"turn_duration"'}
+
+
+# A session with Remote Control on has a bridgeSessionId in its registry entry; its page:
+REMOTE_PAGE = "https://claude.ai/code/"
+REMOTE_ID = re.compile(r"^session_[A-Za-z0-9]+$")
 
 
 def tail_lines(path):
@@ -569,7 +586,7 @@ def live_registry(sessions_dir):
             continue
         try:
             with open(os.path.join(sessions_dir, name), encoding="utf-8", errors="replace") as f:
-                entry = json.load(f)
+                entry = json.JSONDecoder().raw_decode(f.read().lstrip())[0]    # data may follow the object
         except (OSError, ValueError):
             continue
         if not isinstance(entry, dict):
@@ -582,7 +599,9 @@ def live_registry(sessions_dir):
 
 def session_row(session_id, transcript, entry, now):
     """One session as the board shows it, from its transcript (path, mtime) and registry entry;
-    either may be None. The last three fields are for the team report."""
+    either may be None. link is the session's Remote Control page, "" when it has none. The
+    last three fields before it are for the team report. label_rows() adds
+    label, label_source and home."""
     facts = transcript_facts(transcript[0]) if transcript else dict.fromkeys(WANTED)
     entry = entry or {}
     text = lambda value: value if isinstance(value, str) else ""
@@ -600,6 +619,8 @@ def session_row(session_id, transcript, entry, now):
            "recap_age": now - facts["recap"][1] if facts["recap"] and facts["recap"][1] else None,
            "cwd": facts["cwd"] or text(entry.get("cwd")), "up": millis(entry.get("startedAt")),
            "transcript_title": facts["custom_title"] or facts["ai_title"] or ""}
+    bridge = text(entry.get("bridgeSessionId"))
+    row["link"] = REMOTE_PAGE + bridge if REMOTE_ID.match(bridge) else ""
     row["stale"] = row["status"] == "busy" and row["age"] is not None and row["age"] > STALE_AFTER
     return row
 
@@ -671,7 +692,157 @@ def running_sessions(transcripts, sessions_dir, window, now):
         rows.append(row)
     newest = lambda r: min([a for a in [r["age"]] + [s["age"] for s in r["subs"]] if a is not None] or [float("inf")])
     rows.sort(key=newest)
+    label_rows(rows, mains)
     return rows, registry is not None
+
+
+# ---------- session names ----------
+# The label a session is shown under, on the board and in the team report. The first of:
+#   file   REPORT_NAMES_FILE (default ${XDG_CONFIG_HOME:-~/.config}/agent-harness/session-names.tsv):
+#          lines "SESSION-ID-PREFIX<TAB>LABEL", "#" comments and blank lines allowed, a prefix of
+#          at least NAME_PREFIX_MIN characters; the longest prefix that matches wins
+#   typed  the latest "Name: ..." (at most NAME_MAX characters) that the human typed as, or as
+#          the first line of, a message in the session
+#   title  the session's title (the CLI's own, which goes stale)
+# The project (the folder name of the main worktree of the session's directory) goes in front
+# unless the label starts with it, and two sessions that end up with the same text both get
+# the first NAME_ID characters of their session id. label_rows() does all of it.
+# A transcript is read once for its typed name: where the reading stopped is kept in
+# STATE_DIR/session-names-cache.json, and a later run reads only what was written since.
+
+NAME_MAX = 40
+NAME_FILE_MAX = 60          # characters kept of a label from the names file
+NAME_PREFIX_MIN = 6
+NAME_ID = 4
+NAME_LINE = re.compile(r"\A\s*Name:[ \t]*(\S[^\r\n]*?)[ \t]*(?:\r?\n|\Z)")
+NAME_BYTES = re.compile(rb'"type":\s*"user"')
+NOT_THE_HUMAN = ("scheduled", "peer", "task_notification", "task-notification")
+
+
+def names_file():
+    return os.path.expanduser(setting("REPORT_NAMES_FILE", os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agent-harness", "session-names.tsv")))
+
+
+def file_names():
+    """[(session id prefix, label)] of the names file; [] with no file."""
+    names = []
+    try:
+        with open(names_file(), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                prefix, _, label = line.rstrip("\r\n").partition("\t")
+                prefix, label = prefix.strip(), " ".join(clean(label).split())
+                if len(prefix) >= NAME_PREFIX_MIN and not prefix.startswith("#") and label:
+                    names.append((prefix, label[:NAME_FILE_MAX]))
+    except OSError:
+        pass
+    return names
+
+
+def typed_name_in(entry):
+    """The name a transcript line gives its session: the human's message that is, or starts
+    with, a line "Name: ..."; None for any other line."""
+    if entry.get("type") != "user" or entry.get("isMeta") is True or entry.get("isCompactSummary") \
+            or entry.get("isSidechain") is True or entry.get("turnOrigin") in NOT_THE_HUMAN:
+        return None
+    if isinstance(entry.get("origin"), dict) and entry["origin"].get("kind") in NOT_THE_HUMAN:
+        return None
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        if any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content):
+            return None
+        content = next((block["text"] for block in content if isinstance(block, dict)
+                        and block.get("type") == "text" and isinstance(block.get("text"), str)), None)
+    found = NAME_LINE.match(content) if isinstance(content, str) else None
+    name = " ".join(clean(found.group(1)).split()) if found else ""
+    return name if name and len(name) <= NAME_MAX else None
+
+
+def typed_name(path, known):
+    """(name, offset): the latest typed name in a transcript, read from where the last run
+    stopped. known is that run's {"path", "offset", "name"} or None."""
+    name, offset = "", 0
+    try:
+        size = os.path.getsize(path)
+        if known and known.get("path") == path and isinstance(known.get("offset"), int) and 0 <= known["offset"] <= size:
+            name, offset = str(known.get("name") or ""), known["offset"]
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for raw in f:
+                if not raw.endswith(b"\n"):
+                    break           # a line still being written: read it next time
+                offset += len(raw)
+                if b"Name:" not in raw or not NAME_BYTES.search(raw):
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                name = (typed_name_in(entry) if isinstance(entry, dict) else None) or name
+    except OSError:
+        pass
+    return name, offset
+
+
+_projects = {}
+
+
+def project_name(cwd):
+    """The folder name of the main worktree of the repository a directory is in, so that every
+    worktree of a project carries the project's name; the directory's own name outside git."""
+    if not cwd:
+        return "?"
+    if cwd not in _projects:
+        top = toplevel(cwd)
+        _projects[cwd] = os.path.basename((main_worktree(top) if top else cwd).rstrip("/")) or "?"
+    return _projects[cwd]
+
+
+def label_rows(rows, transcripts):
+    """Give each session row its label, label_source (file, typed or title) and home (its
+    project's name). transcripts is {session id: (path, mtime)}."""
+    cache_path = os.path.join(STATE_DIR, "session-names-cache.json")
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    cache = cache if isinstance(cache, dict) else {}
+    names, seen = file_names(), {}
+    for row in rows:
+        session, name, source = row["id"], "", "title"
+        if session in transcripts:
+            known = cache.get(session) if isinstance(cache.get(session), dict) else None
+            typed, offset = typed_name(transcripts[session][0], known)
+            seen[session] = {"path": transcripts[session][0], "offset": offset, "name": typed}
+            if typed:
+                name, source = typed, "typed"
+        matches = [(len(prefix), label) for prefix, label in names if session.startswith(prefix)]
+        if matches:
+            name, source = max(matches)[1], "file"
+        name = name or " ".join(clean(row["title"]).split()) or session[:8]
+        home = project_name(row.get("cwd")) if row.get("cwd") else row["project"]
+        row["home"], row["label_source"] = home, source
+        row["label"] = name if home == "?" or name.lower().startswith(home.lower()) else "%s \u00b7 %s" % (home, name)
+    counts = {}
+    for row in rows:
+        counts[row["label"].lower()] = counts.get(row["label"].lower(), 0) + 1
+    for row in rows:
+        if counts[row["label"].lower()] > 1:
+            row["label"] = "%s (%s)" % (row["label"], row["id"][:NAME_ID])
+    if any(cache.get(session) != entry for session, entry in seen.items()):
+        cache.update(seen)
+        cache = {session: entry for session, entry in cache.items()
+                 if isinstance(entry, dict) and os.path.isfile(str(entry.get("path")))}
+        try:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            with open(cache_path + ".%d" % os.getpid(), "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+            os.replace(cache_path + ".%d" % os.getpid(), cache_path)
+        except OSError:
+            pass
+    return rows
 
 
 WINDOW_STEP = 1024 * 1024   # bytes read per step back through a transcript

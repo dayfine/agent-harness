@@ -47,7 +47,9 @@
 #                   whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes,
 #                   with its subagents under it. Per session: context size (OVER above the
 #                   budget), time since the last write, status and its age (STALE: busy with
-#                   no write for an hour), project, branch, PR, name, and the latest recap
+#                   no write for an hour), project, branch, PR, its label (the name the names
+#                   file or a "Name: ..." line of the human gives it, else its title, with
+#                   its project: dev/lib/agent-sessions.sh), and the latest recap
 #                   the session wrote for an absent user. Only the last 256 KB of a transcript
 #                   is read. The registry and transcript formats are not documented and may
 #                   change: every field is optional, and a missing one is a "?" or a blank.
@@ -442,7 +444,7 @@ def screen(board, opts, now):
         add("      CTX         AGE  %s NAME, then project, branch and PR" % cell("STATUS", 11), "dim")
         for row in board["sessions"]:
             add("    %s %s  %s %s" % (context_cells(row, board["budget"]), cell(age(row["age"]), 6, True),
-                                      cell(status_cell(row), 11), row["title"]))
+                                      cell(status_cell(row), 11), row.get("label") or row["title"]))
             where = [row["project"], row["branch"], "main(bg)" if row["kind"] == "bg" else "main",
                      "PR#%d" % row["pr"] if row["pr"] else "", "agents:%d" % row["pending"] if row["pending"] else ""]
             add(DETAIL + "  ".join(x for x in where if x), "dim")

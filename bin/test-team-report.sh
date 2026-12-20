@@ -51,8 +51,8 @@ report() { run TEAM_REPORT_NOW="$NOW" GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/
 # block <name>: that session's block, from its verdict line to the next empty line, with each
 # wrapped field joined back into one line
 block() {
-  printf '%s\n' "$OUT" | awk -v name="   $1" '
-    index($0, name) && !/^ / { on = 1 }
+  printf '%s\n' "$OUT" | awk -v name="$1" '
+    index($0, name) && /^[A-Z][A-Z +-]*   / { on = 1 }
     on && /^$/ { exit }
     on && /^            / { sub(/^ +/, " "); held = held $0; next }
     on { if (held != "") print held; held = $0 }
@@ -60,6 +60,30 @@ block() {
 }
 # row <text>: the number of the first output line with that text (0 if none)
 row() { printf '%s\n' "$OUT" | grep -n -F -- "$1" | head -1 | cut -d: -f1 | grep . || echo 0; }
+TAB=$(printf '\t')
+# on_terminal command...: run the command on a pseudo-terminal and print what it wrote
+on_terminal() {
+  python3 - "$@" <<'EOF'
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("env", ["env"] + sys.argv[1:])
+out = b""
+while True:
+    try:
+        chunk = os.read(fd, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+EOF
+}
+# wider <n>: how many lines on stdin have more than n characters
+wider() { python3 -c 'import sys
+print(sum(1 for line in sys.stdin.buffer.read().decode("utf-8").splitlines() if len(line) > int(sys.argv[1])))' "$1"; }
 calls() { if [ -f "$FAKE/gh.calls" ]; then wc -l < "$FAKE/gh.calls" | tr -d ' '; else echo 0; fi; }
 
 # ---- fixtures: a repository with a linked worktree, and a ledger ----
@@ -313,6 +337,30 @@ for i in range(40):
     t.human(600 + i, "/goal A made-up goal for session number %d, written long enough to fill a line of the digest" % i)
     t.call(590, "Reading." if i else "Halfway.\n\nNeeds you: pick the split point for the made-up batch.", stop=None if not i else "tool_use")
     t.write()
+# a third team, for the labels: a typed name (the latest one), lines that give no name, two
+# sessions with one title, a name from the file, a label that starts with its project, and a
+# session in a linked worktree
+t = Transcript("aaaa0001-nnnn", BETA, base="tr-names")
+t.human(900, "Name: parser rewrite").call(890, "Noted.").end(890)
+t.human(800, "  Name:   tokenizer  \nStart with the made-up lexer.").call(790, "Reading.")
+t.write()
+t = Transcript("bbbb0002-nnnn", BETA, base="tr-names")
+t.human(900, "Name: a made-up name that is far too long to be one").call(890, "Name: not the human's")
+t.wake(700, "Name: scheduled").call(690, "Looked.")
+t.human(600, "Rename it.\nName: not at the start").call(590, "Done.")
+t.write()
+Transcript("cccc0003-nnnn", BETA, base="tr-names").human(900, "A made-up prompt.").call(890, "Reading.").write()
+Transcript("dddd0004-nnnn", BETA, base="tr-names").human(900, "Name: typed one").call(890, "Reading.").write()
+Transcript("eeee0005-nnnn", BETA, base="tr-names").human(900, "/goal Tidy the made-up docs").call(890, "Reading.").write()
+Transcript("ffff0006-nnnn", SIDE, "side", base="tr-names").human(900, "A made-up prompt.").call(890, "Reading.").write()
+
+# a fourth team, for Discord's limits: twelve sessions that wait with long goals and long needs
+for i in range(12):
+    t = Transcript("wide%04d-xxxx" % i, BETA, base="tr-wide")
+    t.human(600 + i, "/goal " + "a long made-up goal %d " % i * 20)
+    t.call(590, "Halfway.\n\nNeeds you: " + "decide the made-up thing %d " % i * 30)
+    t.end(590)
+    t.write()
 EOF
 
 # ---- fixtures: the live registry ----
@@ -328,6 +376,12 @@ EOF
 }
 live $$ wait0001-wwww "$T/alpha" "login form" interactive idle 7800 18000
 live s2 wait0002-wwww "$T/beta" "schema review" interactive idle 3900 9000
+# Remote Control: the first session has a page (and its entry has data after the JSON object,
+# as the CLI may leave it); the second one's id is not one, so it has no link.
+sed -i.bak 's/"kind"/"bridgeSessionId": "session_MadeUp0001", "kind"/' "$T/sessions/$$.json"
+printf '\n{"left": "over"}\n' >> "$T/sessions/$$.json"
+sed -i.bak 's|"kind"|"bridgeSessionId": "session_../made/up", "kind"|' "$T/sessions/s2.json"
+rm -f "$T/sessions/"*.bak
 live s3 stale001-tttt "$T/beta" "long job" bg busy 10800 10900
 live s4 idle0001-iiii "$T/beta" "nightly check" bg idle 1200 90000
 live s5 spin0001-ssss "$T/alpha-side" "bench runner" interactive busy 300 9000
@@ -342,6 +396,20 @@ while [ "$i" -lt 40 ]; do
   live "../sessions-many/m$i" "many$(printf '%04d' "$i")-mmmm" "$T/beta" "a made-up session number $i with a long name" bg idle 60 600
   i=$((i + 1))
 done
+mkdir -p "$T/sessions-names" "$T/sessions-wide"
+live ../sessions-names/n1 aaaa0001-nnnn "$T/beta" "an old title" interactive busy 60 900
+live ../sessions-names/n2 bbbb0002-nnnn "$T/beta" "same title" interactive busy 60 900
+live ../sessions-names/n3 cccc0003-nnnn "$T/beta" "same title" interactive busy 60 900
+live ../sessions-names/n4 dddd0004-nnnn "$T/beta" "a title" interactive busy 60 900
+live ../sessions-names/n5 eeee0005-nnnn "$T/beta" "Beta tidy-up" interactive busy 60 900
+live ../sessions-names/n6 ffff0006-nnnn "$T/alpha-side" "side work" interactive busy 60 900
+i=0
+while [ "$i" -lt 12 ]; do
+  live "../sessions-wide/w$i" "wide$(printf '%04d' "$i")-xxxx" "$T/beta" "$(awk -v i="$i" 'BEGIN { while (n++ < 8) printf "a long made-up title %d ", i }')" interactive idle 590 600
+  i=$((i + 1))
+done
+live ../sessions-wide/q1 calm0001-xxxx "$T/beta" "calm one" interactive idle 90000 99000
+live ../sessions-wide/q2 calm0002-xxxx "$T/beta" "calm two" interactive idle 90000 99000
 printf '{"pid": %s, "sessionId": "old00001-oooo"}\n' "$$" > "$T/sessions/s11.json"
 printf '{"pid": %s, "sessionId": "dead0001-dddd", "name": "a dead entry", "status": "busy"}\n' "$DEAD_PID" > "$T/sessions/$DEAD_PID.json"
 printf 'not json\n' > "$T/sessions/broken.json"
@@ -378,6 +446,10 @@ cat > "$T/bin/notify" <<'EOF'
 # Fake notify.sh: keeps its arguments and its stdin, and answers as the real one does.
 printf '%s\n' "$*" > "$FAKE/notify.args"
 cat > "$FAKE/notify.stdin"
+while [ $# -gt 1 ]; do
+  [ "$1" = --discord-json ] && cp "$2" "$FAKE/notify.json"
+  shift
+done
 echo "notify: sent by a made-up sink"
 EOF
 chmod +x "$T/bin/gh" "$T/bin/notify"
@@ -389,19 +461,19 @@ is "nothing on stderr" "$ERR" ""
 has "time, window and the live sessions" "$OUT" "TEAM REPORT   2026-01-12 12:00 UTC   last 24h   11 session(s)"
 has "counts by verdict" "$OUT" "verdicts  2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet;"
 has "total calls and volume" "$OUT" "cost      64 calls, 7.1M tokens (input side + output; a cache read counts in full)"
-has "the largest waste is named" "$OUT" "waste     nightly check: 5.1M tokens in 8 wakes that changed nothing"
-if [ "$(row 'WAITING ON YOU   login form')" -lt "$(row 'STALE   long job')" ] \
-  && [ "$(row 'STALE   long job')" -lt "$(row 'IDLE-BURN + OVER BUDGET   nightly check')" ] \
-  && [ "$(row 'IDLE-BURN + OVER BUDGET   nightly check')" -lt "$(row 'SPINNING   log reader')" ] \
-  && [ "$(row 'SPINNING   log reader')" -lt "$(row 'ON TRACK   report writer')" ] \
-  && [ "$(row 'ON TRACK   report writer')" -lt "$(row 'ACTIVE   batch job')" ] \
-  && [ "$(row 'ACTIVE   batch job')" -lt "$(row 'QUIET   docs tidy')" ]; then
+has "the largest waste is named" "$OUT" "waste     beta · nightly check: 5.1M tokens in 8 wakes that changed nothing"
+if [ "$(row 'WAITING ON YOU   alpha · login form')" -lt "$(row 'STALE   beta · long job')" ] \
+  && [ "$(row 'STALE   beta · long job')" -lt "$(row 'IDLE-BURN + OVER BUDGET   beta · nightly check')" ] \
+  && [ "$(row 'IDLE-BURN + OVER BUDGET   beta · nightly check')" -lt "$(row 'SPINNING   beta · log reader')" ] \
+  && [ "$(row 'SPINNING   beta · log reader')" -lt "$(row 'ON TRACK   alpha · report writer')" ] \
+  && [ "$(row 'ON TRACK   alpha · report writer')" -lt "$(row 'ACTIVE   beta · batch job')" ] \
+  && [ "$(row 'ACTIVE   beta · batch job')" -lt "$(row 'QUIET   beta · docs tidy')" ]; then
   ok "needs-you first, then stale, idle-burn and spinning, then on track, active, quiet"
 else bad "order" "$OUT"; fi
-if [ "$(row 'ACTIVE   batch job')" -lt "$(row 'ACTIVE   sheet reader')" ] \
-  && [ "$(row 'SPINNING   log reader')" -lt "$(row 'SPINNING   bench runner')" ]; then
+if [ "$(row 'ACTIVE   beta · batch job')" -lt "$(row 'ACTIVE   beta · sheet reader')" ] \
+  && [ "$(row 'SPINNING   beta · log reader')" -lt "$(row 'SPINNING   alpha · bench runner')" ]; then
   ok "within a verdict, the larger volume first"; else bad "order by volume" "$OUT"; fi
-is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | awk 'length($0) > 100' | wc -l | tr -d ' ')" 0
+is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
 has "a long field wraps under its label" "$OUT" "            subagents: 0 live, 0 pending"
 hasnt "a registry entry whose process is gone is not listed" "$OUT" "Typo fixer"
 hasnt "nor a transcript with no registry entry" "$OUT" "Gone without a trace"
@@ -414,6 +486,8 @@ has "the goal is the latest /goal line the human typed" "$B" "goal      Ship the
 has "the recap, with its age and without the CLI's hint" "$B" "recap     2h05m ago: Made-up recap: the form validates."
 hasnt "the hint is gone" "$B" "turn off recaps"
 has "the Needs you sentence of the last message" "$B" "needs you approve the migration before the next deploy."
+has "its Remote Control page, from an entry with data after its JSON" "$B" "link      https://claude.ai/code/session_MadeUp0001"
+is "no link line for a session with no page" "$(printf '%s\n' "$OUT" | grep -c '^  link ')" 1
 has "a merged PR, by one gh call" "$B" "PRs       #7 merged"
 has "streamed copies of one call count once, with the largest usage" "$B" "cost      3 calls, 123k tokens; context 40k now, 40k peak; no wakes"
 has "evidence: the worktree's launch, the write, the turn, the human's messages" "$B" \
@@ -504,13 +578,13 @@ echo "team-report: window and ended sessions"
 report --hours 0.1 --no-gh
 has "a shorter window" "$OUT" "last 0.1h"
 has "counts only what is inside it" "$(block "report writer")" "cost      3 calls, 143k tokens (2 calls, 82k in subagents)"
-has "a session with nothing inside it is quiet" "$OUT" "QUIET   sheet reader"
+has "a session with nothing inside it is quiet" "$OUT" "QUIET   beta · sheet reader"
 has "a session that asked before the window is still waiting" "$(block "login form")" "why       for 2h10m; its last message asks"
 report --all
 has "--all adds sessions that ended inside the window" "$OUT" "13 session(s)"
 has "a session whose process is gone, by its title" "$(block "Typo fixer")" "state     session, ended 1h00m ago; beta -"
-has "judged like the others" "$OUT" "ON TRACK   Typo fixer"
-has "a session with no registry entry, by its title" "$OUT" "ACTIVE   Gone without a trace"
+has "judged like the others" "$OUT" "ON TRACK   beta · Typo fixer"
+has "a session with no registry entry, by its title" "$OUT" "ACTIVE   beta · Gone without a trace"
 hasnt "a session last written before the window is not listed" "$OUT" "Long past"
 
 echo "team-report: gh"
@@ -537,7 +611,7 @@ is "and calls nothing" "$(calls)" "$before"
 
 echo "team-report: config"
 run TEAM_REPORT_NOW="$NOW" REPORT_SPIN_CALLS=30 sh "$R" --config="$T/board.conf" --no-gh
-has "the environment wins over the config file" "$OUT" "ACTIVE   log reader"
+has "the environment wins over the config file" "$OUT" "ACTIVE   beta · log reader"
 run TEAM_REPORT_NOW="$NOW" STATUS_BOARD_CONF="$T/board.conf" REPORT_STALE_MIN=180 REPORT_IDLE_WAKES=9 BOARD_CONTEXT_BUDGET=400000 sh "$R" --no-gh
 hasnt "REPORT_STALE_MIN moves the stale rule" "$OUT" "STALE"
 hasnt "REPORT_IDLE_WAKES moves the idle-burn rule" "$OUT" "IDLE-BURN"
@@ -547,7 +621,7 @@ run TEAM_REPORT_NOW="$NOW" REPORT_IDLE_SHARE=101 REPORT_SHORT_REPLY=5 sh "$R" --
 hasnt "REPORT_IDLE_SHARE moves the idle-burn rule" "$OUT" "IDLE-BURN"
 has "REPORT_SHORT_REPLY is the length of a short reply" "$(block "nightly check")" "8 changed nothing, 0 of those a look and a short reply"
 run TEAM_REPORT_NOW="$NOW" REPORT_WRITE_TOOLS="Read" sh "$R" --config "$T/board.conf" --no-gh
-has "REPORT_WRITE_TOOLS names the tools that write" "$OUT" "ON TRACK   log reader"
+has "REPORT_WRITE_TOOLS names the tools that write" "$OUT" "ON TRACK   beta · log reader"
 run TEAM_REPORT_NOW="$NOW" REPORT_CHANGE_COMMANDS='git' sh "$R" --config "$T/board.conf" --no-gh
 has "REPORT_CHANGE_COMMANDS names the shell commands that write" "$(block "report writer")" "; 4 calls that write;"
 run TEAM_REPORT_NOW="$NOW" XDG_STATE_HOME="$T/empty-state" sh "$R" --no-gh
@@ -570,66 +644,201 @@ echo "team-report: markdown"
 report --format markdown
 is "markdown exits 0" "$RC" 0
 has "a title" "$(printf '%s\n' "$OUT" | head -1)" "# Team report, 2026-01-12 12:00 UTC"
-has "a section per session" "$OUT" "## WAITING ON YOU: login form"
+has "a table: its header" "$OUT" "| Session | Verdict | Tokens | Calls | Ctx | Evidence |"
+has "numbers to the right" "$OUT" "|:--|:--|--:|--:|--:|:--|"
+has "a row: the verdict in bold, the numbers as code" "$OUT" \
+  "| alpha · login form | **WAITING ON YOU** | \`123k\` | \`3\` | \`40k\` | \`1\` commit · \`1\` merged · \`2\` runs passed |"
+has "a context over the budget" "$OUT" "| beta · nightly check | **IDLE-BURN** | \`5.1M\` | \`17\` | \`300k\` **over** | nothing yet |"
+is "a row per session" "$(printf '%s\n' "$OUT" | grep -c '^| .* | \*\*')" 11
+if [ "$(row '| Session |')" -lt "$(row '## WAITING ON YOU')" ]; then ok "the table comes before the sections"; else bad "markdown order" "$OUT"; fi
+has "the Remote Control page" "$OUT" "- Link: <https://claude.ai/code/session_MadeUp0001>"
+is "only where there is one" "$(printf '%s\n' "$OUT" | grep -c '^- Link: ')" 1
+has "a section per session" "$OUT" "## WAITING ON YOU: alpha · login form"
 has "the goal in full" "$OUT" "- Goal: Ship the login form  [/goal]"
 has "each PR with its link, state and title" "$OUT" "  - [example-org/alpha#9](https://github.com/example-org/alpha/pull/9) draft ci:run: Weekly report"
 has "a PR whose state is not known" "$OUT" "  - [example-org/alpha#12](https://github.com/example-org/alpha/pull/12) (state not checked)"
 has "the session id, for a look at its transcript" "$OUT" "(session wait0001)"
 
+echo "team-report: the table"
+report
+TABLE=$(printf '%s\n' "$OUT" | awk '/^SESSION / { on = 1 } on && /^$/ { exit } on')
+is "a header and a row per session" "$(printf '%s\n' "$TABLE" | wc -l | tr -d ' ')" 12
+is "the header" "$(printf '%s\n' "$TABLE" | sed -n 1p)" \
+  "SESSION                VERDICT          TOKENS   CALLS     CTX  EVIDENCE"
+is "a row: label, verdict in upper case, numbers to the right, counts" "$(printf '%s\n' "$TABLE" | sed -n 2p)" \
+  "alpha · login form     WAITING ON YOU     123k       3     40k  1 commit · 1 merged · 2 runs passed"
+is "a context over the budget has a mark" "$(printf '%s\n' "$TABLE" | grep 'nightly check')" \
+  "beta · nightly check   IDLE-BURN          5.1M      17   300k!  nothing yet"
+is "the rows are in the report's order" "$(printf '%s\n' "$TABLE" | sed -n '8p;12p' | cut -c1-21 | tr '\n' '|')" \
+  "alpha · report writer|beta · docs tidy     |"
+is "no row is wider than 100 columns" "$(printf '%s\n' "$TABLE" | wider 100)" 0
+hasnt "no colour when the output is not a terminal" "$OUT" "$(printf '\033')"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-wide" BOARD_TRANSCRIPTS_DIR="$T/tr-wide" sh "$R" --config "$T/board.conf" --no-gh
+is "long labels: no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
+has "a long label is cut in the table" "$OUT" "beta · a long made-up title 0 a long made-up..  WAITING ON YOU"
+run TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh --all
+has "calls that write are counted when there is nothing else to show" "$OUT" "beta · Typo fixer            ON TRACK            82k       2     40k  1 write"
+on_terminal TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh > "$T/tty.out"
+if grep -q "$(printf '\033\\[33mWAITING ON YOU\033\\[0m')" "$T/tty.out"; then ok "on a terminal the verdict is coloured"; else bad "colour" "no amber verdict"; fi
+on_terminal NO_COLOR=1 TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh > "$T/tty.out"
+if grep -q "$(printf '\033')" "$T/tty.out"; then bad "NO_COLOR" "colour in the output"; else ok "NO_COLOR turns it off"; fi
+has "and the table is still there" "$(cat "$T/tty.out")" "SESSION "
+
+echo "team-report: labels"
+# nteam QUOTA-LOG [option...]: the report on the team of the labels
+nteam() {
+  log=$1
+  shift
+  run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-names" BOARD_TRANSCRIPTS_DIR="$T/tr-names" BOARD_QUOTA_LOG="$log" \
+    sh "$R" --config "$T/board.conf" --no-gh "$@"
+}
+names() { run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-names" BOARD_TRANSCRIPTS_DIR="$T/tr-names" "$@" sh "$R" names --config "$T/board.conf"; }
+names
+is "names exits 0" "$RC" 0
+is "one line per session" "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" 6
+is "a typed name: the latest, with the project in front" "$(printf '%s\n' "$OUT" | grep '^aaaa0001')" \
+  "aaaa0001${TAB}beta · tokenizer${TAB}typed${TAB}beta${TAB}"
+is "a long line, the session's own, a wake's and one inside a message give no name; the same text gets the id" \
+  "$(printf '%s\n' "$OUT" | grep '^bbbb0002')" "bbbb0002${TAB}beta · same title (bbbb)${TAB}title${TAB}beta${TAB}"
+is "both of the two that read the same" "$(printf '%s\n' "$OUT" | grep '^cccc0003' | cut -f 2)" "beta · same title (cccc)"
+is "a label that starts with its project is left as it is; the goal's start" "$(printf '%s\n' "$OUT" | grep '^eeee0005')" \
+  "eeee0005${TAB}Beta tidy-up${TAB}title${TAB}beta${TAB}Tidy the made-up docs"
+is "a linked worktree has its project's name" "$(printf '%s\n' "$OUT" | grep '^ffff0006')" \
+  "ffff0006${TAB}alpha · side work${TAB}title${TAB}alpha${TAB}"
+is "with no names file the typed name stands" "$(printf '%s\n' "$OUT" | grep '^dddd0004' | cut -f 2,3)" "beta · typed one${TAB}typed"
+printf '# made-up names\n\ndddd00\tfrom the file\ndddd0004-n\tthe longer prefix\ndddd\ttoo short a prefix\ncccc0003\tbeta: its own\nzzzz9999\tnobody\n' > "$T/names.tsv"
+names REPORT_NAMES_FILE="$T/names.tsv"
+is "the names file wins over a typed name, the longest prefix first" "$(printf '%s\n' "$OUT" | grep '^dddd0004' | cut -f 2,3)" \
+  "beta · the longer prefix${TAB}file"
+is "a file label that starts with the project" "$(printf '%s\n' "$OUT" | grep '^cccc0003' | cut -f 2,3)" "beta: its own${TAB}file"
+is "and the other one is no duplicate now" "$(printf '%s\n' "$OUT" | grep '^bbbb0002' | cut -f 2)" "beta · same title"
+mkdir -p "$T/config/agent-harness"
+printf 'aaaa0001\tfrom the default file\n' > "$T/config/agent-harness/session-names.tsv"
+names
+is "the default names file is in the config folder" "$(printf '%s\n' "$OUT" | grep '^aaaa0001' | cut -f 2,3)" "beta · from the default file${TAB}file"
+rm -f "$T/config/agent-harness/session-names.tsv"
+if [ -s "$T/state/agent-harness/session-names-cache.json" ]; then ok "where each transcript was read to is kept"; else bad "cache" "no cache file"; fi
+python3 -c 'import json, sys
+line = {"type": "user", "timestamp": sys.argv[2], "turnOrigin": "human", "message": {"role": "user", "content": [{"type": "text", "text": "Name: third name"}]}}
+open(sys.argv[1], "a").write(json.dumps(line) + "\n")' "$T/tr-names/-p-beta/aaaa0001-nnnn.jsonl" "$(iso 60)"
+names
+is "a name typed since the last run is read" "$(printf '%s\n' "$OUT" | grep '^aaaa0001' | cut -f 2)" "beta · third name"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-names" BOARD_TRANSCRIPTS_DIR="$T/tr-names" REPORT_NAMES_FILE="$T/names.tsv" \
+  sh "$R" --config "$T/board.conf" --no-gh
+has "the report's blocks carry the labels" "$OUT" "ACTIVE   beta · the longer prefix"
+has "and its table" "$OUT" "beta · third name "
+report names --send; is "names with --send is a usage error" "$RC" 4
+
 echo "team-report: digest"
 report --format digest
 is "digest exits 0" "$RC" 0
-has "digest header" "$(printf '%s\n' "$OUT" | sed -n 1p)" "team report 2026-01-12 12:00 UTC, last 24h: 11 session(s)"
-has "digest counts" "$(printf '%s\n' "$OUT" | sed -n 2p)" "2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; 1 over budget"
-has "digest cost and waste" "$(printf '%s\n' "$OUT" | sed -n 3p)" "64 calls, 7.1M tokens; waste: nightly check: 5.1M tokens in 8 wakes that changed nothing"
-has "a session: verdict, name, reason" "$OUT" "- WAITING ON YOU: login form: for 2h10m; its last message asks"
-has "then what it needs and what it cost" "$OUT" "  needs you: approve the migration before the next deploy. | 3 calls, 123k"
-has "or its goal" "$OUT" "  goal: Write the weekly report | 6 calls, 346k"
-chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
-if [ "$chars" -le 1800 ] && [ "$chars" -gt 1200 ]; then ok "digest is at most 1,800 characters ($chars)"; else bad "digest length" "$chars"; fi
-is "no digest line is longer than 150 characters" "$(printf '%s\n' "$OUT" | awk 'length($0) > 150' | wc -l | tr -d ' ')" 0
-has "the quiet sessions share one line" "$(printf '%s\n' "$OUT" | tail -1)" "- QUIET (1): docs tidy"
-is "every session has its two lines when there is room" "$(printf '%s\n' "$OUT" | grep -c '^  ')" 10
-# A team too large for one digest: second lines go first, then sessions, by whole lines.
-run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-many" BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf" --no-gh --format digest
-chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
-if [ "$chars" -le 1800 ] && [ "$chars" -gt 1500 ]; then ok "a long digest is still at most 1,800 characters ($chars)"; else bad "long digest length" "$chars"; fi
-has "it counts every session" "$(printf '%s\n' "$OUT" | sed -n 1p)" "40 session(s)"
-named=$(printf '%s\n' "$OUT" | grep -c '^- [A-Z]')
-left=$(printf '%s\n' "$OUT" | sed -n 's/^- and \([0-9]*\) more in the full report$/\1/p')
-is "the sessions it names and the ones it leaves out add up" "$((named + ${left:-0}))" 40
-is "it ends on a whole line that says how many are left out" "$(printf '%s\n' "$OUT" | tail -1)" "- and $left more in the full report"
-has "needs-you comes first" "$(printf '%s\n' "$OUT" | sed -n 4p)" "- WAITING ON YOU: a made-up session number 0 with a long name"
-has "and keeps what it needs from the human" "$(printf '%s\n' "$OUT" | sed -n 5p)" "  needs you: pick the split point for the made-up batch. | 1 call, 41k"
-is "the other second lines went first" "$(printf '%s\n' "$OUT" | grep -c '^  ')" 1
-is "every line is a whole line" "$(printf '%s\n' "$OUT" | sed 1,3d | grep -v -c -e '^- [A-Z]' -e '^  needs you: ' -e '^- and [0-9]* more in the full report$' || true)" 0
+is "the digest is one line: date, sessions, calls, tokens, verdicts" "$OUT" \
+  "team report Mon 2026-01-12, last 24h: 11 sessions, 64 calls, 7.1M tokens; 2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; 1 over budget"
+report --show-json; is "--show-json without the digest format is a usage error" "$RC" 4
+
+echo "team-report: the Discord message"
+# emb EXPRESSION: a python expression over d, the JSON that --show-json printed; E is d["embeds"]
+emb() { python3 -c 'import json, sys
+d = json.load(open(sys.argv[1])); E = d["embeds"]
+chars = lambda e: len(e.get("title", "")) + len(e.get("description", "")) + sum(len(f["name"]) + len(f["value"]) for f in e.get("fields", []))
+fields = lambda e: {f["name"]: f["value"] for f in e.get("fields", [])}
+print(eval(sys.argv[2]))' "$T/embeds.json" "$1"; }
+show() { "$@" --format digest --show-json; printf '%s\n' "$OUT" > "$T/embeds.json"; }
+RED=15548997 AMBER=15774258 GREEN=5763719 GREY=9807270
+show report
+is "--show-json exits 0" "$RC" 0
+has "the digest line goes to stderr" "$ERR" "team report Mon 2026-01-12, last 24h: 11 sessions"
+is "it parses, and has embeds and no mentions" "$(emb 'sorted(d)')" "['allowed_mentions', 'embeds']"
+is "nobody is pinged" "$(emb 'd["allowed_mentions"]')" "{'parse': []}"
+is "the summary's title" "$(emb 'E[0]["title"]')" "Team report · Mon 2026-01-12 · last 24h"
+is "its description: the counts, the numbers in bold" "$(emb 'E[0]["description"]')" \
+  "**2** waiting on you · **1** stale · **1** idle-burn · **2** spinning · **1** on track · **3** active · **1** quiet · **1** over budget"
+is "its fields" "$(emb 'fields(E[0])')" "{'Sessions': '**11**', 'Calls': '**64**', 'Tokens': '**7.1M**', 'Waste': '**5.1M**'}"
+is "its fields sit side by side" "$(emb 'all(f["inline"] for f in E[0]["fields"])')" True
+is "red with a stale session" "$(emb 'E[0]["color"]')" "$RED"
+is "no kind and project in front" "$(emb '"[info]" in json.dumps(d)')" False
+is "sessions: who waits on you, spinning, stale, idle-burn, on track, active; the rest in the last embed" \
+  "$(emb '" | ".join(e["title"] for e in E[1:])')" \
+  "alpha · login form | beta · schema review | beta · log reader | alpha · bench runner | beta · long job | beta · nightly check | alpha · report writer | beta · batch job | 2 more · 1 quiet"
+is "colours by verdict" "$(emb '[e["color"] for e in E[1:]]')" "[$AMBER, $AMBER, $RED, $RED, $RED, $RED, $GREEN, $GREEN, $GREY]"
+is "a session with a Remote Control page: its title links there" "$(emb 'E[1].get("url")')" "https://claude.ai/code/session_MadeUp0001"
+is "an id that is not one gives no link" "$(emb '[e.get("url") for e in E[2:]]')" "[None, None, None, None, None, None, None, None]"
+is "a session's description is its goal" "$(emb 'E[1]["description"]')" "Ship the login form"
+is "or its recap" "$(emb 'E[2]["description"]')" "Made-up recap: two schemas compared. Next: your call on which one to keep."
+is "its fields" "$(emb 'fields(E[1])')" \
+  "{'Verdict': '**WAITING ON YOU**', 'Tokens': '**123k** · 3 calls', 'Context': '**40k**', 'Evidence': '**1** commit · **1** merged · **2** runs passed', 'Needs you': 'approve the migration before the next deploy.'}"
+is "Needs you has a line of its own" "$(emb '[f["inline"] for f in E[1]["fields"]]')" "[True, True, True, True, False]"
+is "over budget beside the verdict" "$(emb 'fields(E[6])["Verdict"]')" "**IDLE-BURN** · **OVER BUDGET**"
+is "nothing to show" "$(emb 'fields(E[6])["Evidence"]')" "nothing yet"
+is "the peak when it differs" "$(emb 'fields(E[7])["Context"]')" "**60k** · peak 120k"
+is "no Needs you field when nothing is asked" "$(emb '"Needs you" in fields(E[7])')" False
+is "the last embed: who got no embed, with the verdict, then the quiet" "$(emb 'E[-1]["description"].split("\n")')" \
+  "['beta · sheet reader: **ACTIVE**', 'old00001: **ACTIVE**', 'beta · docs tidy: quiet']"
+is "at most 10 embeds" "$(emb 'len(E)')" 10
+# Twelve sessions that all wait, with long labels, goals and needs, and two quiet ones.
+show run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-wide" BOARD_TRANSCRIPTS_DIR="$T/tr-wide" sh "$R" --config "$T/board.conf" --no-gh
+is "14 sessions with long text: at most 10 embeds" "$(emb 'len(E) <= 10')" True
+is "at most 6,000 characters over all embeds" "$(emb 'sum(chars(e) for e in E) <= 6000')" True
+is "and the room is used" "$(emb 'sum(chars(e) for e in E) > 4500')" True
+is "titles, descriptions and field values within Discord's limits" \
+  "$(emb 'all(len(e["title"]) <= 256 and len(e.get("description", "")) <= 4096 and all(0 < len(f["value"]) <= 1024 for f in e.get("fields", [])) for e in E)')" True
+is "a goal is cut to 160 characters" "$(emb 'len(E[1]["description"])')" 160
+is "what it needs is cut to 300" "$(emb 'len(fields(E[1])["Needs you"])')" 300
+OWN=$(emb 'len(E) - 2')
+is "the last embed counts the sessions it folds" "$(emb 'E[-1]["title"]')" "$((12 - OWN)) more · 2 quiet"
+is "each by label and verdict, the quiet last, and what it cannot name is counted" \
+  "$(emb '(lambda lines: sum(1 for l in lines if l.endswith((": **WAITING ON YOU**", ": quiet"))) + sum(int(l.split()[1]) for l in lines if l.endswith("more in the full report")))(E[-1]["description"].split("\n"))')" "$((12 - OWN + 2))"
+has "the first of them waits" "$(emb 'E[-1]["description"].split("\n")[0]')" ": **WAITING ON YOU**"
+is "amber when the most urgent thing is a wait" "$(emb 'E[0]["color"]')" "$AMBER"
+is "no wake that changed nothing: no waste" "$(emb 'fields(E[0])["Waste"]')" none
+show nteam "$T/no-such.tsv"
+is "green when nothing needs attention" "$(emb 'set(e["color"] for e in E)')" "{$GREEN}"
+is "with no quiet session and room for all: the summary and an embed each" "$(emb 'len(E)')" 7
+show run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-many" BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf" --no-gh
+is "40 sessions: 10 embeds" "$(emb 'len(E)')" 10
+is "within 6,000 characters" "$(emb 'sum(chars(e) for e in E) <= 6000')" True
+is "the one that waits comes first" "$(emb 'E[1]["title"]')" "beta · a made-up session number 0 with a long name"
+is "the rest are counted" "$(emb 'E[-1]["title"]')" "32 more"
+is "and named, each on a line" "$(emb 'len(E[-1]["description"].split("\n"))')" 32
 
 echo "team-report: send"
 report --format digest --send
 is "--send exits 0" "$RC" 0
-is "notify.sh is called with the kind, the project and the half-day key" "$(cat "$FAKE/notify.args")" \
-  "send --kind info --project team --key team-report-2026-01-12-pm -"
-is "the digest goes in on stdin, whole" "$(cat "$FAKE/notify.stdin")" "$(printf '%s\n' "$OUT" | sed '$d')"
+is "notify.sh is called with the kind, the project, the half-day key and the message's file" \
+  "$(sed 's/--discord-json [^ ]*/--discord-json FILE/' "$FAKE/notify.args")" \
+  "send --kind info --project team --key team-report-2026-01-12-pm --discord-json FILE -"
+is "the digest line goes in on stdin" "$(cat "$FAKE/notify.stdin")" "$(printf '%s\n' "$OUT" | sed '$d')"
 is "what notify.sh said is printed last" "$(printf '%s\n' "$OUT" | tail -1)" "notify: sent by a made-up sink"
+show report
+if python3 -c 'import json, sys
+sys.exit(0 if json.load(open(sys.argv[1])) == json.load(open(sys.argv[2])) else 1)' "$FAKE/notify.json" "$T/embeds.json"; then
+  ok "the file is the message that --show-json prints"; else bad "sent file" "$(cat "$FAKE/notify.json")"; fi
+if [ -e "$(sed 's/.*--discord-json \([^ ]*\) .*/\1/' "$FAKE/notify.args")" ]; then bad "temp file" "still there"; else ok "the file is removed afterwards"; fi
 run TEAM_REPORT_NOW=$((NOW - 14400)) GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/notify" sh "$R" --config "$T/board.conf" --no-gh --send
-has "a morning report has the morning key" "$(cat "$FAKE/notify.args")" "--key team-report-2026-01-12-am -"
+has "a morning report has the morning key" "$(cat "$FAKE/notify.args")" "--key team-report-2026-01-12-am "
 has "--send with the text format prints the report" "$OUT" "TEAM REPORT   2026-01-12 08:00 UTC"
-has "and sends the digest" "$(sed -n 1p "$FAKE/notify.stdin")" "team report 2026-01-12 08:00 UTC, last 24h"
+has "and sends the digest" "$(sed -n 1p "$FAKE/notify.stdin")" "team report Mon 2026-01-12, last 24h"
 rm -f "$FAKE/notify.args"
 report --no-gh
 if [ -f "$FAKE/notify.args" ]; then bad "without --send nothing is sent" "notify.sh was called"; else ok "without --send nothing is sent"; fi
+report --no-gh --format digest --show-json
+if [ -f "$FAKE/notify.args" ]; then bad "--show-json sends nothing" "notify.sh was called"; else ok "--show-json sends nothing"; fi
 run TEAM_REPORT_NOW="$NOW" TEAM_REPORT_NOTIFY="$T/no-such-notify" sh "$R" --config "$T/board.conf" --no-gh --send
 is "a missing notify.sh is not a failure" "$RC" 0
 has "it is said" "$(printf '%s\n' "$OUT" | tail -1)" "team-report: not sent, no notify.sh beside this script"
 # shellcheck disable=SC2016  # the fake curl is written out as it is
 printf '#!/bin/sh\ncat > /dev/null\nfor a in "$@"; do case $a in @*) cp "${a#@}" "$FAKE/posted.json" ;; esac; done\nprintf 204\n' > "$T/bin/curl"
 chmod +x "$T/bin/curl"
-run TEAM_REPORT_NOW="$NOW" NOTIFY_NOW="$NOW" NOTIFY_CURL="$T/bin/curl" NOTIFY_DISCORD_WEBHOOK_URL=https://hooks.invalid/w/made-up \
-  sh "$R" --config "$T/board.conf" --no-gh --format digest --send
-has "through the real notify.sh: its answer" "$(printf '%s\n' "$OUT" | tail -1)" "notify: sent by discord (team-report-2026-01-12-pm)"
-POSTED=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["content"])' "$FAKE/posted.json")
-has "the post starts with the kind and the project" "$(printf '%s\n' "$POSTED" | sed -n 1p)" "[info] team: team report 2026-01-12 12:00 UTC"
-has "and keeps its lines" "$(printf '%s\n' "$POSTED" | sed -n 4p)" "- WAITING ON YOU: login form"
+real() { run TEAM_REPORT_NOW="$NOW" NOTIFY_NOW="$NOW" NOTIFY_CURL="$T/bin/curl" NOTIFY_DISCORD_WEBHOOK_URL=https://hooks.invalid/w/made-up "$@" \
+  sh "$R" --config "$T/board.conf" --no-gh --format digest --send; cp "$FAKE/posted.json" "$T/embeds.json"; }
+real
+is "through the real notify.sh: its answer, and no complaint about the file" "$(printf '%s\n' "$OUT" | tail -1)" "notify: sent by discord (team-report-2026-01-12-pm)"
+is "the post is the embeds, with no plain line" "$(emb 'sorted(d)')" "['allowed_mentions', 'embeds']"
+is "and starts with the summary" "$(emb 'E[0]["title"]')" "Team report · Mon 2026-01-12 · last 24h"
+has "the attention file has the digest line" "$(cat "$T/state/agent-harness/attention.tsv")" "team report Mon 2026-01-12, last 24h: 11 sessions"
+real NOTIFY_QUIET_MIN=0 BOARD_SESSIONS_DIR="$T/sessions-wide" BOARD_TRANSCRIPTS_DIR="$T/tr-wide"
+is "notify.sh takes the message of the long team too" "$(printf '%s\n' "$OUT" | tail -1)" "notify: sent by discord (team-report-2026-01-12-pm)"
+is "as embeds" "$(emb 'len(E) > 5')" True
 
 echo "team-report: plan quota"
 # quota_log FILE ROW...: write a quota log. A row is "AGO 5H_PCT 5H_RESETS WEEK_PCT WEEK_RESETS":
@@ -654,31 +863,37 @@ has "text: then the counts" "$(printf '%s\n' "$OUT" | sed -n 3p)" "  verdicts  2
 report --format markdown
 has "markdown: a line of the header" "$OUT" "- Quota: $WEEK FAST"
 report --format digest
-is "digest: the second line" "$(printf '%s\n' "$OUT" | sed -n 2p)" "quota $WEEK FAST"
-is "digest: then the counts" "$(printf '%s\n' "$OUT" | sed -n 3p)" "$COUNTS"
+is "digest: each window's state ends the line" "$OUT" "team report Mon 2026-01-12, last 24h: 11 sessions, 64 calls, 7.1M tokens; $COUNTS; quota week 21% FAST"
 report --format digest --send
-is "the digest that is sent has it" "$(sed -n 2p "$FAKE/notify.stdin")" "quota $WEEK FAST"
+has "the digest that is sent has it" "$(cat "$FAKE/notify.stdin")" "; quota week 21% FAST"
+cp "$FAKE/notify.json" "$T/embeds.json"
+is "the message: the quota line first, the percentage and the state in bold" "$(emb 'E[0]["description"].split("\n")[0]')" \
+  "week **21%** used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset **FAST**"
+has "then the counts" "$(emb 'E[0]["description"].split("\n")[1]')" "**2** waiting on you"
+show nteam "$T/state/agent-harness/quota-log.tsv"
+is "a fast window makes a quiet team's summary amber" "$(emb 'E[0]["color"]')" "$AMBER"
+quota_log "$T/critical.tsv" "1800 - - 37 302400" "0 - - 40 302400"
+show nteam "$T/critical.tsv"
+is "a critical window makes it red" "$(emb 'E[0]["color"]')" "$RED"
+has "and says so in bold" "$(emb 'E[0]["description"]')" "**CRITICAL**"
 rm -f "$T/state/agent-harness/quota-log.tsv"
 quota_log "$T/elsewhere/quota.tsv" "1200 18 9000 39.5 302400" "0 20 9000 40.5 302400"
 { cat "$T/board.conf"; printf 'BOARD_QUOTA_LOG="%s"\n' "$T/elsewhere/quota.tsv"; } > "$T/quota.conf"
 run TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/quota.conf" --no-gh --format digest
-is "BOARD_QUOTA_LOG in the config file: the week second" "$(printf '%s\n' "$OUT" | sed -n 2p)" \
-  "quota week 40.5% used, 50% elapsed, pace 0.5%/h (last hour 3.0%/h): lasts to the reset in 4d ok"
-is "the 5-hour window third" "$(printf '%s\n' "$OUT" | sed -n 3p)" \
-  "quota 5h 20% used, 50% elapsed, pace 8.0%/h (last hour 6.0%/h): lasts to the reset in 2h30m ok"
-is "and the counts after both" "$(printf '%s\n' "$OUT" | sed -n 4p)" "$COUNTS"
-# The team too large for one digest: sessions are left out, the quota lines are not.
-run TEAM_REPORT_NOW="$NOW" BOARD_QUOTA_LOG="$T/elsewhere/quota.tsv" BOARD_SESSIONS_DIR="$T/sessions-many" \
-  BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf" --no-gh --format digest
-chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
-if [ "$chars" -le 1800 ] && [ "$chars" -gt 1500 ]; then ok "a long digest with quota lines is at most 1,800 characters ($chars)"; else bad "long digest length" "$chars"; fi
-has "the cap leaves sessions out" "$(printf '%s\n' "$OUT" | tail -1)" "more in the full report"
-has "and keeps the week's line" "$(printf '%s\n' "$OUT" | sed -n 2p)" "quota week 40.5% used"
-has "and the 5-hour window's" "$(printf '%s\n' "$OUT" | sed -n 3p)" "quota 5h 20% used"
-has "needs-you still comes first among the sessions" "$(printf '%s\n' "$OUT" | sed -n 6p)" "- WAITING ON YOU: a made-up session number 0"
+has "BOARD_QUOTA_LOG in the config file: the week, then the 5-hour window" "$OUT" "; $COUNTS; quota week 40.5% ok, 5h 20% ok"
+show run TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/quota.conf" --no-gh
+is "the message has a line for each, then the counts" "$(emb 'E[0]["description"].split("\n")[:2]')" \
+  "['week **40.5%** used, 50% elapsed, pace 0.5%/h (last hour 3.0%/h): lasts to the reset in 4d **ok**', '5h **20%** used, 50% elapsed, pace 8.0%/h (last hour 6.0%/h): lasts to the reset in 2h30m **ok**']"
+has "and the counts after both" "$(emb 'E[0]["description"].split("\n")[2]')" "**2** waiting on you"
+# The team too large for one message: sessions are folded, the quota lines are not.
+show run TEAM_REPORT_NOW="$NOW" BOARD_QUOTA_LOG="$T/elsewhere/quota.tsv" BOARD_SESSIONS_DIR="$T/sessions-many" \
+  BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf" --no-gh
+is "a long message with quota lines keeps Discord's limit" "$(emb 'len(E) == 10 and sum(chars(e) for e in E) <= 6000')" True
+has "and keeps the week's line" "$(emb 'E[0]["description"]')" "week **40.5%** used"
+has "and the 5-hour window's" "$(emb 'E[0]["description"]')" "5h **20%** used"
 run TEAM_REPORT_NOW="$NOW" BOARD_QUOTA_LOG="$T/no-such.tsv" sh "$R" --config "$T/board.conf" --no-gh --format digest
 is "no log: exit 0" "$RC" 0
-is "no log: the counts are the second line" "$(printf '%s\n' "$OUT" | sed -n 2p)" "$COUNTS"
+has "no log: the line ends with the counts" "$OUT" "tokens; $COUNTS"
 hasnt "and there is no quota line" "$OUT" "quota"
 
 echo "team-report: $PASS passed, $FAIL failed"

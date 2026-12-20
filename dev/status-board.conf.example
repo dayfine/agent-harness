@@ -52,6 +52,12 @@ $HOME/src/beta
 # BOARD_GH_CACHE_SEC and the BOARD_QUOTA_ variables above, and the thresholds of its verdicts
 # below.
 
+# Names for sessions, on the board and in the report: lines "SESSION-ID-PREFIX<TAB>LABEL"
+# (a prefix of 6 characters or more; "#" comments). Without a line here a session is named by
+# the latest "Name: ..." line the human typed in it, else by its title.
+# "team-report.sh names" lists the live sessions with their ids.
+#REPORT_NAMES_FILE="$HOME/.config/agent-harness/session-names.tsv"
+
 # stale: a busy session that has written nothing for this many minutes.
 #REPORT_STALE_MIN=60
 

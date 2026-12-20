@@ -106,9 +106,13 @@ Commands below are run from the repo root.
 7. **Optional: a team report twice a day.** `team-report.sh` gives each live
    session a block: its goal, what it has to show for the last 24 hours, what
    it cost, and a verdict (waiting on you, stale, idle-burn, spinning, on
-   track, active, quiet). `--send` posts its digest, at most 1,800 characters,
-   as one `info` message whose key names the half-day. A cron line for 08:00
-   and 20:00, with the script's full path:
+   track, active, quiet). `--send` posts its digest as one `info` message
+   whose key names the half-day: on Discord a summary and a card per session
+   (embeds, as Discord renders no table in a message), elsewhere one line.
+   To give a session a name you will recognize there, type `Name: ...` in it,
+   or list it in `~/.config/agent-harness/session-names.tsv`
+   (`team-report.sh names` prints the ids). A cron line for 08:00 and 20:00,
+   with the script's full path:
 
    ```sh
    0 8,20 * * * sh /full/path/to/dev/lib/team-report.sh --format digest --send
@@ -124,8 +128,9 @@ Commands below are run from the repo root.
   the board (`dev/lib/status-board.sh`), where it stays until
   `notify.sh resolve --key KEY`.
 - One line, under 200 characters, leading with what you would act on. The
-  digest is the one longer message. Discord content is cut at 1,900
-  characters.
+  team report is the one longer message: `send --discord-json FILE` posts a
+  message with embeds to Discord, checked against Discord's limits first.
+  Discord content is cut at 1,900 characters.
 - A key that already has an open item is not pushed again, and no key is
   pushed twice within 30 minutes (`--quiet-min`). Those messages are recorded
   as `suppressed` in the attention file, which never leaves the machine.

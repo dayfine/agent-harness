@@ -208,6 +208,12 @@ has "session counts" "$OUT" "sessions: 5 main (alive or written in the last 15 m
 has "a session over budget is marked" "$(line 'login form')" "171k OVER"
 has "with the time since its last write" "$(line 'login form')" "12s  busy 3m"
 hasnt "the registry name beats the transcript title" "$OUT" "Title the registry name beats"
+has "a session's label has its project in front" "$(line 'login form')" "busy 3m     alpha · login form"
+printf '# made-up names\nalpha001\tthe form work\n' > "$T/names.tsv"
+run STATUS_BOARD_NOW="$NOW" GH="$T/bin/gh" REPORT_NAMES_FILE="$T/names.tsv" sh "$B" --config "$T/board.conf"
+has "a label from the names file replaces the title" "$(line 'the form work')" "busy 3m     alpha · the form work"
+hasnt "and the title is gone" "$OUT" "login form"
+board
 has "project, branch, PR and pending agents" "$OUT" "alpha  feature/login  main  PR#7  agents:2"
 has "the recap is shown with its age" "$OUT" "recap 5m ago: Made-up recap: the form validates"
 has "a subagent shows its type and description" "$(line 'find the validators')" "- sub Explore: find the validators"
@@ -435,6 +441,14 @@ quota
 is "exit 0" "$RC" 0
 is "fast: used, elapsed, both paces, the projected end and its distance from the reset" "$(second)" "$BY_HAND"
 hasnt "a window whose fields are empty has no line" "$OUT" "QUOTA 5h"
+# Several sessions write the log, each the reading of its own last call: an idle one writes an
+# old, lower percentage between fresh rows. Inside one window the highest reading so far stands,
+# so these rows read as the ones above: 17% an hour ago, 21% now.
+quota_log "3600 - - 17 574560" "2700 - - 12 574560" "1800 - - 21 574560" "900 - - 16 574560" "0 - - 19 574560"
+quota
+is "a lower reading between fresh rows is an old one: the window's highest stands" "$(second)" "$BY_HAND"
+quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+quota
 has "a fast window is under NEEDS YOU" "$(line 'quota  plan')" "week FAST: 21% used, out in ~32h, 5d before reset"
 quota BOARD_QUOTA_CRITICAL_HOURS=24
 # 79 / 4.0 = 19.75 h at the last hour's pace: the sooner of the two ends is the one that counts.
