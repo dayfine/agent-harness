@@ -40,7 +40,7 @@ get_body() {
 
 # has_harness_tag <file> <value>
 # Returns 0 if the file is tagged `harness: <value>`: in the YAML frontmatter
-# for .md, as a `# harness:` comment in the first 20 lines for .sh/.yml/.conf
+# for .md, as a `# harness:` comment in the first 20 lines for .sh/.py/.yml/.conf
 # and for extensionless scripts (a #! first line).
 has_harness_tag() {
   f="$1"; v="$2"
@@ -49,7 +49,7 @@ has_harness_tag() {
       # Must be inside the YAML frontmatter block
       awk -v v="$v" 'BEGIN{c=0;found=0} /^---$/{c++; if(c==2)exit; next} c==1 && $0 ~ ("^harness:[[:space:]]*" v "([[:space:]]|$)"){found=1} END{exit (found ? 0 : 1)}' "$f"
       ;;
-    *.sh|*.yml|*.conf)
+    *.sh|*.py|*.yml|*.conf)
       head -20 "$f" | grep -qE "#[[:space:]]*harness:[[:space:]]*$v([[:space:]]|\$)"
       ;;
     *.*)
