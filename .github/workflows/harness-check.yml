@@ -18,6 +18,10 @@ on:
       - 'bin/test-session-brief.sh'
       - 'dev/lib/token-meter.sh'
       - 'bin/test-token-meter.sh'
+      - 'dev/lib/token_meter.py'
+      - 'dev/lib/pr-tree.sh'
+      - 'dev/lib/pr_tree.py'
+      - 'bin/test-pr-tree.sh'
 
 jobs:
   check-harness:
@@ -46,3 +50,6 @@ jobs:
       - name: Test token-meter.sh
         if: hashFiles('bin/test-token-meter.sh') != ''
         run: sh bin/test-token-meter.sh
+      - name: Test pr-tree.sh
+        if: hashFiles('bin/test-pr-tree.sh') != ''
+        run: sh bin/test-pr-tree.sh
