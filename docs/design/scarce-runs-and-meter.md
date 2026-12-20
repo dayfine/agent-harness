@@ -4,7 +4,7 @@ Status: agreed design, 2026-12-20. Build in progress; see "Build order".
 
 ## Summary
 
-The harness gains three things, all as rules and small scripts in the style
+The harness gains four things, all as rules and small scripts in the style
 of the rest of this repo. There is still no runtime and no control plane: the
 agent session stays the orchestrator.
 
@@ -16,6 +16,9 @@ agent session stays the orchestrator.
    the cheaper tiers under it and the stop rules.
 3. **A meter.** One weekly report of what the model tokens bought: tokens per
    accepted result and tokens per scarce run.
+4. **A view for the human.** A board, a team report and a push channel, so
+   that the human reads where things stand instead of asking, and a rule for
+   how sessions communicate.
 
 Moving work to other model providers is the last and smallest part. The
 measurements below say that most waste is in how the loop is run, not in
@@ -208,6 +211,39 @@ over budget.
   behind quota guards. No gateway or proxy sits on a plan login. Any fan-out
   goes to an API key.
 
+## The human's view and team communication
+
+Several sessions and their subagents work at once, and from outside the human
+cannot tell what each is for, whether it is getting there, or what waits on
+them. Three scripts answer that without spending agent tokens, because they
+read only local files, `git` and the forge:
+
+- **The board** (`status-board.sh`): one terminal screen. What needs the
+  human, what is running, each project's branch and handoff age, open pull
+  requests, scarce targets.
+- **The team report** (`team-report.sh`): for each live session, its goal,
+  its state, evidence of progress (pull requests, commits, accepted runs),
+  its cost (calls, tokens, context) and a verdict by rule: on track, waiting
+  on the human, spinning, stale, idle but still waking, over budget. Sent
+  twice a day and printed on demand.
+- **The push** (`notify.sh`): a webhook to the human's phone for the few
+  events that need them now, with dedupe so that a loop cannot spam.
+
+The agent CLI's own session files are the source. They are not a documented
+interface, so every field is optional: a missing one costs a column, not the
+report. The sessions being reported on need no change and spend nothing.
+
+`team-communication.md` treats the sessions as a remote team. It gives each
+kind of information one channel, and says what every session owes so that
+the report can be read mechanically: a goal line, a last message that stands
+alone and ends with what the human must do, a claim before using anything
+shared, and no recurring wake without a stated cost and an end.
+
+The first run of a prototype report showed why. A session whose work had
+been paused for days still had a scheduled check firing every few minutes.
+Each firing re-read the full context and answered "nothing new", at about
+half the daily token volume of the busiest working session.
+
 ## A model in a running loop
 
 Deliverables run without a model. The agent writes and repairs the code; the
@@ -222,8 +258,9 @@ Following the three-layer model in `CLAUDE.md`:
 
 | Layer | Holds |
 |---|---|
-| Reusable (this repo) | The gate and ledger script, the hook that refuses a raw scarce-run command, the meter, the brief template and its check, the ready-task script, and the rules that describe them. |
+| Reusable (this repo) | The gate and ledger script, the hook that refuses a raw scarce-run command, the meter, the board, the team report and the push script, the brief template and its check, the ready-task script, and the rules that describe them. |
 | Project | A small config (the ledger path, thresholds, the patterns of the raw command), a result reader that turns the project's own run records into trial lines, its briefs, and the registration of the hook. |
+| Machine | The list of projects the board covers and the push webhook. Both live in the user's config folder, outside every repo. |
 
 The hook follows a pattern that has already worked for one guard: a wrapper
 is the only supported way to start the action, and the raw command is
@@ -243,12 +280,14 @@ refused. An explicit environment override exists for the human.
 1. The run ledger, the gate, the hook and script-watched runs, wired into the
    first consuming project.
 2. In parallel, the meter.
-3. The brief template and its check.
-4. The `needs` field in the tracker and the ready-task script.
-5. Context budgets per role and the first smaller-model shadow trials.
-6. A brief in the second project as the generality test; then the core is
+3. In parallel, the board and the push; then the team report, which reuses
+   the board's reading of sessions.
+4. The brief template and its check.
+5. The `needs` field in the tracker and the ready-task script.
+6. Context budgets per role and the first smaller-model shadow trials.
+7. A brief in the second project as the generality test; then the core is
    frozen.
-7. Secondary lanes, judged by the meter.
+8. Secondary lanes, judged by the meter.
 
 ## Open
 
@@ -263,3 +302,10 @@ refused. An explicit environment override exists for the human.
   script. The note is recorded so that a reviewer can.
 - How a plan's usage windows weight cached reads and model tiers is not
   documented, so the meter reports token volume and not cost.
+- The team report's verdicts are rules over counts. They show effort and
+  output, not whether the work is good. If the rules prove too thin, a small
+  model may write a short reading from the report's facts, never from the
+  transcripts.
+- A session's goal is known exactly only when the session states one. Until
+  sessions follow `team-communication.md`, the report falls back to the
+  session's title and its latest recap.
