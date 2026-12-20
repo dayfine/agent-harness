@@ -136,6 +136,14 @@ f="$TMPDIR_TEST/script.sh"
 printf '#!/bin/sh\n# harness: reusable\necho hello\n' > "$f"
 assert_true  "sh with # harness: reusable"       has_reusable_tag "$f"
 
+f="$TMPDIR_TEST/script.py"
+printf '#!/usr/bin/env python3\n# harness: reusable\nprint("hello")\n' > "$f"
+assert_true  "py with # harness: reusable"       has_reusable_tag "$f"
+
+f="$TMPDIR_TEST/no_tag.py"
+printf 'print("hello")\n' > "$f"
+assert_false "py without tag"                    has_reusable_tag "$f"
+
 f="$TMPDIR_TEST/no_tag.yml"
 printf 'name: My Workflow\non: push\n' > "$f"
 assert_false "yml without tag"                   has_reusable_tag "$f"
