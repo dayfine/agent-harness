@@ -157,6 +157,53 @@ pattern (per dispatch, plus the dispatcher's wakes). The pattern pays when
 tokens per step fall; if a chain has few waits and short stages, one agent
 may still be cheaper.
 
+`dev/lib/token-meter.sh` takes the reading from Claude Code's local
+transcripts, with no service to run: `sh dev/lib/token-meter.sh --days 7`
+prints one markdown report for the current repo and its worktrees. It shows
+both factors (calls by context size, and the sessions whose peak context
+passed `--budget`, default 150k) and who spent what: by model, main session
+or subagent type. Two flags turn volume into a price per result:
+
+- **`--prs`:** tokens per merged pull request; branches whose PR was closed
+  or never opened count against the merged ones.
+- **`--ledger FILE`:** tokens per launch and per trial of a scarce verifier
+  (a shared device, a slow job), from a ledger of its runs.
+
+The token numbers are volumes, not costs: a cache read counts in full. Two
+baselines put a volume in proportion:
+
+- **API-equivalent at list price:** the same volume at the API's published
+  price per model, each kind of token at its own rate, in the totals and by
+  model. The table is built in, with the date it was read; `--prices FILE`
+  replaces it. It is a list price for the volume, not what a subscription
+  costs or what a bill would be.
+- **Plan quota:** with a quota log (`--quota-log FILE`, or the default path
+  below), the points a plan's 5-hour and 7-day windows gained, set against
+  the calls of all projects in the same spans, and the size of a full window
+  that implies. It is an estimate for this machine's mix: use elsewhere on
+  the account moves the percentage too, and how the vendor weights cached
+  reads and model tiers is not published.
+
+The quota log is written by a status line script, from the `rate_limits`
+fields of the JSON it gets on stdin (each window may be absent). At most one
+row a minute, and a failure never reaches the status line:
+
+```sh
+input=$(cat)   # the status line's JSON; the script already reads it
+(
+  log="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/quota-log.tsv"
+  mkdir -p "${log%/*}"
+  [ -s "$log" ] || printf 'epoch\tfive_hour_pct\tfive_hour_resets\tseven_day_pct\tseven_day_resets\n' > "$log"
+  now=$(date +%s); last=$(tail -n 1 "$log" | cut -f1)
+  case "$last" in '' | *[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge 60 ] || exit 0
+  row=$(printf '%s' "$input" | jq -r '.rate_limits // empty
+    | [.five_hour.used_percentage, .five_hour.resets_at,
+       .seven_day.used_percentage, .seven_day.resets_at] | map(. // "") | @tsv')
+  [ -z "$(printf '%s' "$row" | tr -d '\t')" ] || printf '%s\t%s\n' "$now" "$row" >> "$log"
+) > /dev/null 2>&1 || true
+```
+
 ## What a reviewer can check
 
 - **C1.** No agent definition or brief tells a subagent to wait for CI or
