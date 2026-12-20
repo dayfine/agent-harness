@@ -56,6 +56,7 @@ A refusal exits 3 and prints the rule and the fix. Do what it says.
 | G3 | **parked**: the target is stopped again and has used its re-plans (`SCARCE_REPLAN_LIMIT`, 1) | the human |
 | G4 | the target's latest probe or baseline launch has a trial with no graded number | `amend` |
 | G5 | a launch on the same target or the same resource is not closed | waiting, or `close` when it is dead |
+| G6 | only with `SCARCE_BRIEF_DIR` set: a probe or verification on a target that no checked ramp-up brief covers; baseline and recording runs are allowed | a checked brief (`ramp-up-brief.md`) |
 
 A pass resets the streak, not the re-plan count. That count resets only on
 acceptance (`SCARCE_ACCEPT_PASSES`, 3 passes in a row) or when the human
@@ -111,6 +112,7 @@ To set it up, copy `dev/scarce-run.conf.example` to `dev/scarce-run.conf`, list
 the raw commands in `SCARCE_RAW_PATTERNS`, and register `dev/lib/scarce-run-hook.sh`
 as a PreToolUse hook on the Bash tool (its header has the snippet). A project
 script that cannot wrap its command in `run` calls `open`, `trial` and `close`.
+To turn G6 on, set `SCARCE_BRIEF_DIR` to the briefs folder (`dev/briefs`), and list in `SCARCE_BRIEF_EXEMPT` the kinds of target that need no brief.
 
 ## What a reviewer can check
 

@@ -1,13 +1,15 @@
 #!/bin/sh
 # Tests for dev/lib/scarce-run.sh and dev/lib/scarce-run-hook.sh. The ledger,
 # the logs and every config live in a temp dir; the real state directory is
-# never touched. Needs git and python3 (the hook reads JSON with it).
+# never touched. Needs git and python3 (the hook reads JSON with it, and
+# brief-check.sh, which gate rule G6 asks, is written in it).
 # Run with: sh bin/test-scarce-run.sh    (TEST_SH=dash to run the scripts under dash)
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SR="$SCRIPT_DIR/../dev/lib/scarce-run.sh"
 HOOK="$SCRIPT_DIR/../dev/lib/scarce-run-hook.sh"
+BC="$SCRIPT_DIR/../dev/lib/brief-check.sh"
 SH=${TEST_SH:-sh}
 PASS=0
 FAIL=0
@@ -334,6 +336,73 @@ for i in 1 2; do
 done
 wait
 check "two launches at once on one resource: one runs, one is refused" '[ "$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")" = "0 3 " ]'
+
+echo "scarce-run: G6 ramp-up brief"
+brief() { # class, globs [, status]: the template with every placeholder filled, in $D/briefs
+  f="$D/briefs/$1.md"
+  rm -f "$f"
+  "$SH" "$BC" new "$1" --dir "$D/briefs" --targets "$2" --resource default > /dev/null
+  sed -e 's/<higher or lower>/lower/' -e '/^- None:/d' -e 's/<[^<>]*>/9 of 10 on the bench/g' \
+    -e "s/^status: draft/status: ${3:-checked}/" "$f" > "$f.tmp"
+  mv "$f.tmp" "$f"
+}
+probe() { sr check --target "$1" --kind probe --question "does it turn at the door" --prediction "yes" --change "turn one step later"; }
+new g6-off
+sr check --target alpha-walk-1 --kind verification
+check "off without SCARCE_BRIEF_DIR: no brief is asked for" '[ "$RC" -eq 0 ] && ! out_has "G6"'
+sr status
+check "off: status has no brief column" '! out_has "brief"'
+new g6 "SCARCE_BRIEF_DIR='$T/g6/briefs'" "SCARCE_BRIEF_EXEMPT='
+# kinds that were known before briefs
+^legacy-
+  ^old-walk-[0-9]+\$
+'"
+probe alpha-walk-1
+check "a probe on a target with no brief: refused, exit 3" '[ "$RC" -eq 3 ] && out_has "refused \[G6\] alpha-walk-1 is covered by no checked ramp-up brief"'
+check "the refusal names the command that starts a brief and what is still allowed" 'out_has "sh dev/lib/brief-check.sh new <class> --targets \"alpha-walk-1\" --resource default" && out_has "Baseline and recording runs are allowed meanwhile"'
+sr check --target alpha-walk-1 --kind verification
+check "a verification with no brief: refused" '[ "$RC" -eq 3 ] && out_has "\[G6\] alpha-walk-1 .* a verification run"'
+sr run --target alpha-walk-1 --kind verification -- true
+check "run is refused before it opens a launch" '[ "$RC" -eq 3 ] && [ "$(events open)" -eq 0 ]'
+sr run --target alpha-walk-1 --kind baseline --measure 4 -- true
+check "a baseline run is allowed with no brief" '[ "$RC" -eq 0 ] && [ "$(events open)" -eq 1 ]'
+sr check --target alpha-walk-1 --kind recording
+check "a recording run is allowed with no brief" '[ "$RC" -eq 0 ]'
+brief alpha-walk 'alpha-walk-*' draft
+probe alpha-walk-1
+check "a draft brief does not count" '[ "$RC" -eq 3 ] && out_has "\[G6\]"'
+brief alpha-walk 'alpha-walk-*'
+probe alpha-walk-1
+check "a checked brief that covers the target: the probe is allowed" '[ "$RC" -eq 0 ] && out_has "^allowed: kind=probe"'
+sr check --target alpha-walk-1 --kind verification
+check "and so is a verification" '[ "$RC" -eq 0 ]'
+sr check --target beta-backtest-1 --kind verification
+check "a target that the brief's globs do not match: refused" '[ "$RC" -eq 3 ] && out_has "\[G6\] beta-backtest-1 "'
+sr check --target alpha-walk-2 --target beta-backtest-1 --kind verification
+check "a launch on two targets: only the one with no brief is named" '[ "$RC" -eq 3 ] && out_has "\[G6\] beta-backtest-1 " && ! out_has "\[G6\] alpha-walk-2 "'
+sr check --target legacy-7 --kind verification
+check "a target that SCARCE_BRIEF_EXEMPT matches needs no brief" '[ "$RC" -eq 0 ]'
+sr check --target old-walk-12 --kind verification
+check "an exempt pattern after a comment line, indented" '[ "$RC" -eq 0 ]'
+sr check --target old-walk-12b --kind verification
+check "an exempt pattern is a regex, anchored as written" '[ "$RC" -eq 3 ] && out_has "\[G6\] old-walk-12b "'
+passes legacy-7
+sr status
+check "status names each target's brief, or that it is exempt" 'out_has " brief  *next$" && out_has "^alpha-walk-1 .* alpha-walk  *-$" && out_has "^legacy-7 .* (exempt)  *-$"'
+sr status --target beta-backtest-1
+check "status: a target with no brief" 'out_has "^beta-backtest-1 .* none  *-$"'
+sed '/^- Demonstration:/d' "$D/briefs/alpha-walk.md" > "$D/briefs/alpha-walk.tmp"
+mv "$D/briefs/alpha-walk.tmp" "$D/briefs/alpha-walk.md"
+probe alpha-walk-1
+check "status: checked on a brief that fails its check does not count" '[ "$RC" -eq 3 ] && out_has "\[G6\]"'
+new g6-relative "SCARCE_BRIEF_DIR=dev/briefs"
+brief alpha-walk 'alpha-walk-*'
+mkdir -p "$D/repo/dev"
+mv "$D/briefs" "$D/repo/dev/briefs"
+sr check --target alpha-walk-1 --kind verification
+check "a relative SCARCE_BRIEF_DIR starts at the worktree's top folder" '[ "$RC" -eq 0 ]'
+sr check --target beta-backtest-1 --kind verification
+check "and a target outside its briefs is still refused" '[ "$RC" -eq 3 ] && out_has "\[G6\]"'
 
 echo "scarce-run: where the ledger and the config are"
 D="$T/default"

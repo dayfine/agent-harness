@@ -54,6 +54,10 @@
 #       graded number. Cleared by amend.
 #   G5  a launch on the same target or the same resource is not closed.
 #       Cleared by close.
+#   G6  only with SCARCE_BRIEF_DIR set: a probe or verification launch on a
+#       target that no checked ramp-up brief covers (brief-check.sh covers)
+#       and no SCARCE_BRIEF_EXEMPT pattern matches. Baseline and recording
+#       launches are allowed. Cleared by a checked brief.
 # Reported, never refused: accepted (SCARCE_ACCEPT_PASSES passes in a row at
 # some point) and reopened (accepted, SCARCE_RATE_WINDOW trials on record, and
 # a pass rate over the last window under SCARCE_RATE_FLOOR percent).
@@ -77,6 +81,10 @@
 #                        CMD's exit code: 0 pass, 126 or 127 aborted, anything
 #                        else fail at step `exit` (`timeout` at the time limit).
 #   SCARCE_RAW_PATTERNS  read by scarce-run-hook.sh
+#   SCARCE_BRIEF_DIR     the folder of ramp-up briefs; setting it turns G6 on.
+#                        A relative path starts at the worktree's top folder.
+#   SCARCE_BRIEF_EXEMPT  one extended regex (grep -E) per line: targets of an
+#                        already known kind, which need no brief
 #
 # Ledger: tab-separated, a header line, then one event per line, append-only:
 #   time event id resource target kind result at measure cwd session question prediction change note
@@ -191,6 +199,9 @@ _load_conf() {
   SCARCE_RATE_FLOOR=${SCARCE_RATE_FLOOR:-80}
   SCARCE_RUN_TIMEOUT=${SCARCE_RUN_TIMEOUT:-0}
   SCARCE_RESULT_CMD=${SCARCE_RESULT_CMD:-}
+  SCARCE_BRIEF_DIR=${SCARCE_BRIEF_DIR:-}
+  SCARCE_BRIEF_EXEMPT=${SCARCE_BRIEF_EXEMPT:-}
+  case "$SCARCE_BRIEF_DIR" in '' | /*) ;; *) SCARCE_BRIEF_DIR=$SCARCE_REPO_ROOT/$SCARCE_BRIEF_DIR ;; esac
   for v in "$SCARCE_STREAK_LIMIT" "$SCARCE_REPLAN_LIMIT" "$SCARCE_ACCEPT_PASSES" \
     "$SCARCE_RATE_WINDOW" "$SCARCE_RATE_FLOOR" "$SCARCE_RUN_TIMEOUT"; do
     case "$v" in '' | *[!0-9]*) _die "config: limits are whole numbers, got '$v'" ;; esac
@@ -317,6 +328,9 @@ BEGIN {
   LIMIT = ENVIRON["SCARCE_STREAK_LIMIT"] + 0; RLIMIT = ENVIRON["SCARCE_REPLAN_LIMIT"] + 0
   ACCEPT = ENVIRON["SCARCE_ACCEPT_PASSES"] + 0; WINDOW = ENVIRON["SCARCE_RATE_WINDOW"] + 0
   FLOOR = ENVIRON["SCARCE_RATE_FLOOR"] + 0
+  BRIEF_ON = (ENVIRON["S_BRIEF_ON"] != ""); BRIEF = "sh dev/lib/brief-check.sh"
+  nb = split(ENVIRON["S_BRIEFS"], bline, "\n")
+  for (i = 1; i <= nb; i++) if (split(bline[i], bf, "\t") >= 2) brief[bf[1]] = bf[2]
 }
 $1 == "time" || NF < 5 { next }
 { ev = $2; id = $3; tg = $5 }
@@ -361,6 +375,8 @@ END {
       if (d_state == "parked") refuse("G3", t " is PARKED (" summary() "). Fix: " fix(t))
       else if (d_state == "stopped") refuse("G2", t " is STOPPED (" summary() "). Fix: " fix(t))
       if (d_need != "") refuse("G4", t ": launch " d_need " has a trial with no graded number. Fix: " SELF " amend " d_need " --target " t " --measure N")
+      if (BRIEF_ON && (KIND == "probe" || KIND == "verification") && !(t in brief))
+        refuse("G6", t " is covered by no checked ramp-up brief, and a " KIND " run on a new kind of target needs one. Fix: " BRIEF " new <class> --targets \"" t "\" --resource " RES ", fill it in and set status: checked once " BRIEF " check passes; for one more target of a known kind, add it to that brief. Baseline and recording runs are allowed meanwhile (.agents/rules/ramp-up-brief.md)")
     }
     for (i = 1; i <= nl; i++) {
       id = launch[i]
@@ -398,11 +414,12 @@ END {
   }
   if (n == 0) { n = nt; for (i = 1; i <= nt; i++) want[i] = tname[i] }
   fmt = "%-24s %-8s %-20s %-9s %-16s %-9s %-9s %s\n"
-  printf fmt, "target", "state", "streak", "re-plans", "rate (last " WINDOW ")", "accepted", "reopened", "next"
+  printf fmt, "target", "state", "streak", "re-plans", "rate (last " WINDOW ")", "accepted", "reopened", (BRIEF_ON ? sprintf("%-16s ", "brief") : "") "next"
   for (i = 1; i <= n; i++) {
     t = want[i]; derive(t)
     printf fmt, t, d_state, d_s "/" LIMIT (d_s > 0 ? " at " step(d_at) : ""), d_r "/" RLIMIT, \
       (d_wt > 0 ? int(d_wp * 100 / d_wt) "% (" d_wp "/" d_wt ")" : "-"), (d_acc ? "yes" : "no"), (d_reo ? "yes" : "no"), \
+      (BRIEF_ON ? sprintf("%-16s ", (t in brief) ? brief[t] : "none") : "") \
       (d_state == "parked" ? "unpark (human)" : d_state == "stopped" ? "replan" : d_need != "" ? "amend " d_need : "-")
   }
   if (n == 0) print "(no target on record)"
@@ -413,10 +430,38 @@ END {
 }
 '
 
+# G6: "target<TAB>class" for each target that a checked brief covers, and
+# "target<TAB>(exempt)" for each one that a SCARCE_BRIEF_EXEMPT pattern matches.
+_briefs() { # targets
+  [ -n "$SCARCE_BRIEF_DIR" ] && [ -n "$1" ] || return 0
+  all=$1
+  set --
+  while IFS= read -r pattern; do
+    case "$pattern" in '' | '#'*) continue ;; esac
+    set -- "$@" -e "$pattern"
+  done << EOF
+$(printf '%s\n' "$SCARCE_BRIEF_EXEMPT" | sed 's/^[[:space:]]*//')
+EOF
+  need=
+  for t in $all; do
+    if [ $# -gt 0 ] && printf '%s\n' "$t" | grep -E -q "$@"; then
+      printf '%s\t(exempt)\n' "$t"
+    else
+      need="$need $t"
+    fi
+  done
+  # shellcheck disable=SC2086
+  [ -z "$need" ] || sh "$(dirname "$0")/brief-check.sh" covers --dir "$SCARCE_BRIEF_DIR" $need 2>/dev/null | cut -f 1,2
+}
+
 _state() { # mode, targets
+  briefs=
+  case "$1" in
+    gate | status) briefs=$(_briefs "${2:-$(awk -F '\t' 'NR > 1 && $5 != "" && !s[$5]++ { printf "%s ", $5 }' "$(_src)")}") ;;
+  esac
   S_MODE=$1 S_TARGETS=$2 S_KIND=$O_kind S_RESOURCE=$O_resource S_QUESTION=$O_question \
     S_PREDICTION=$O_prediction S_CHANGE=$O_change S_SELF=$SELF S_RULE=$RULE S_NOW=$(date +%s) \
-    awk "$STATE_AWK" "$(_src)"
+    S_BRIEF_ON=$SCARCE_BRIEF_DIR S_BRIEFS=$briefs awk "$STATE_AWK" "$(_src)"
 }
 
 # One launch: found, kind, targets, closed, trials, trials not passed.

@@ -31,6 +31,7 @@ your project.
     long-chain-ownership.md    — scripts wait, agents decide: runner, handoff, CI waits, budgets
     memory-consolidation.md    — "dreaming": curate the memory store on a churn-adaptive cadence; cross-repo tiers
     scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking; agents read verdicts
+    ramp-up-brief.md           — the one-page brief a new problem class needs before its first probe on a scarce device
   standing-rules.conf          — which agents must carry which standing-rules roles
 .claude/skills/
   pr-tree/SKILL.md             — "print the PR tree and queue"; runs dev/lib/pr-tree.sh
@@ -55,6 +56,8 @@ dev/
   lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused (config: dev/scarce-run.conf)
   lib/scarce-run-hook.sh       — PreToolUse hook: refuses the raw scarce-run command outside scarce-run.sh
   scarce-run.conf.example      — example config for the two scripts above
+  lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
+  ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md
   plans/README.md              — conventions for `dev/plans/<feature>-<YYYY-MM-DD>.md` files
   status/_index.md             — skeleton index of tracked work
 ```

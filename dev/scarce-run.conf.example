@@ -50,3 +50,15 @@ SCARCE_RAW_PATTERNS='
 # ^(\./)?tools/bench-run( |$)
 # ^make +device-test( |$)
 '
+
+# Ramp-up briefs (.agents/rules/ramp-up-brief.md). Setting the folder turns
+# gate rule G6 on: a probe or verification run needs a checked brief that
+# covers its target (dev/lib/brief-check.sh). A relative path starts at the
+# worktree's top folder, so a brief counts in the worktree that holds it.
+#SCARCE_BRIEF_DIR=dev/briefs
+
+# Targets of an already known kind, which need no brief: one extended regex
+# (grep -E) per line, matched against the target name.
+SCARCE_BRIEF_EXEMPT='
+# ^checkpoint-[0-9]+$
+'

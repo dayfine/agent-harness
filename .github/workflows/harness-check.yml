@@ -19,6 +19,9 @@ on:
       - 'dev/lib/scarce-run.sh'
       - 'dev/lib/scarce-run-hook.sh'
       - 'bin/test-scarce-run.sh'
+      - 'dev/lib/brief-check.sh'
+      - 'dev/ramp-up-brief-template.md'
+      - 'bin/test-brief-check.sh'
 
 jobs:
   check-harness:
@@ -47,3 +50,6 @@ jobs:
       - name: Test scarce-run.sh
         if: hashFiles('bin/test-scarce-run.sh') != ''
         run: sh bin/test-scarce-run.sh
+      - name: Test brief-check.sh
+        if: hashFiles('bin/test-brief-check.sh') != ''
+        run: sh bin/test-brief-check.sh
