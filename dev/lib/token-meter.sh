@@ -82,4 +82,13 @@ set -eu
 
 command -v python3 >/dev/null 2>&1 || { echo "token-meter: python3 not found" >&2; exit 2; }
 
-exec python3 "$(dirname "$0")/token_meter.py" "$@"
+# The program sits beside this script, not beside a link to it.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+exec python3 "$(dirname "$self")/token_meter.py" "$@"
