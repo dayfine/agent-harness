@@ -1,0 +1,311 @@
+# Design: scarce runs, the meter and lanes
+
+Status: agreed design, 2026-12-20. Build in progress; see "Build order".
+
+## Summary
+
+The harness gains four things, all as rules and small scripts in the style
+of the rest of this repo. There is still no runtime and no control plane: the
+agent session stays the orchestrator.
+
+1. **A gate on scarce runs.** When acceptance needs a resource that is slow,
+   serial or costly, every run on it must be started through a script that
+   records why the run exists and refuses runs that repeat a known failure.
+2. **A ramp-up method.** Before spending scarce runs on a new kind of
+   problem, an agent writes a one-page brief that names the scarce verifier,
+   the cheaper tiers under it and the stop rules.
+3. **A meter.** One weekly report of what the model tokens bought: tokens per
+   accepted result and tokens per scarce run.
+4. **A view for the human.** A board, a team report and a push channel, so
+   that the human reads where things stand instead of asking, and a rule for
+   how sessions communicate.
+
+Moving work to other model providers is the last and smallest part. The
+measurements below say that most waste is in how the loop is run, not in
+which provider runs it.
+
+## Why
+
+Two findings from the projects this harness came from.
+
+**Scarce runs were spent on repeats.** In a project whose acceptance check is
+a real device, one target was run 55 times with 4 passes, and almost all of
+its failures were at the same step. Across about 5,600 recorded runs, 335
+failures were the fourth or later in a row at the same step. The rules that
+should have stopped this existed in writing ("one hypothesis and one
+prediction per run", "after about ten runs, step back"). Nothing enforced
+them. A simulator of the same target passed about nine runs in ten while the
+device passed about one in ten, and tuning continued against both.
+
+**Model spend was mostly long sessions waking often.** A scan of local
+session transcripts showed that nearly all input volume was sessions
+re-reading their own context, that most of it was in calls with very large
+contexts, and that almost all of it ran on the largest models, subagents
+included. `long-chain-ownership.md` reports the same shape for the first
+source project. Work of that kind cannot be handed to another provider; it
+has to be avoided.
+
+## Principles
+
+1. **The source projects are examples.** Reusable files name no project,
+   device or domain. A project supplies its verifier tiers, its recordings
+   and its budget units.
+2. **The design must carry to another project.** The core is not frozen
+   until a second project, whose scarce verifier is of a different kind, runs
+   on it unchanged.
+3. **The primary plan is the pool to protect.** Other plans and metered APIs
+   are secondary lanes. The order of savings is: do not wake an agent, send
+   less context, use a smaller model, and only then use another lane.
+4. **The scarce verifier sets the pace.** The number to raise is what each
+   scarce run teaches.
+5. **Ramp-up is a method the harness owns.** On a new kind of problem the
+   agent finds the scarce verifier, builds cheaper tiers under it, checks
+   that they predict it, and sets stop rules before it spends scarce runs.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Scarce verifier | The acceptance check whose runs are the limiting resource: a device, a long job, a paid service, a person's review. |
+| Scarce run (trial) | One run of the scarce verifier. |
+| Launch | One command an agent starts. A launch may produce several trials. |
+| Target | The thing being verified, such as one checkpoint or one experiment. |
+| Tier | One level of verification, from the cheapest up to the scarce verifier. |
+| Problem class | A kind of problem that needs its own approach. One more target of a known kind is not a new class. |
+| Brief | The one-page ramp-up plan for a problem class. |
+| Ledger | The append-only record of launches, trials and re-plans. |
+| Gate | The script that allows or refuses a launch. |
+| Lane | A way to run model work: the primary plan, another vendor's CLI on its own plan, or a metered API. |
+| Meter | The script that attributes tokens to accepted results and scarce runs. |
+
+## Scarce runs
+
+### The gate
+
+A gate script must pass before any scarce run that an agent starts. Runs the
+human starts by hand are exempt.
+
+| Rule | What it requires |
+|---|---|
+| Before a run | A probe run records one line each for the question, the predicted outcome and the one change under test. Baseline, verification and recording runs declare their kind and need no new question each time. |
+| After a run | The result plus one graded number, such as the error at the last point reached. Pass or fail alone is too little: at a low pass rate it carries almost no information. |
+| Streak stop | After three failures in a row at the same step, the target is refused until a re-plan note names a different approach: split the target, move the question to a cheaper tier, or ask for a hand demonstration. Another parameter change is not a re-plan. |
+| One re-plan, then park | The agent may re-plan once on its own. A second streak stop parks the target, and only the human unparks it. |
+| Open launches | A target or resource with an unclosed launch is refused until that launch is closed. |
+
+The gate reads its state from the ledger. The ledger lives outside every
+worktree, because all worktrees share the resource.
+
+### Who watches a run
+
+A script starts the run, waits for it, and exits with a verdict of a few
+lines: each trial's result, failing step and graded number, the target's
+state, and the path of the log. The raw output goes to the log. An agent
+starts the script as a tracked background task and reads the verdict; it
+never polls a run. This is `long-chain-ownership.md` applied to scarce runs:
+scripts wait, agents decide.
+
+### Acceptance
+
+Three passes in a row accept a target. That is deliberately cheap and
+deliberately provisional: three of three still allows a true failure rate
+above one half. The ledger therefore keeps a running pass rate per target
+from every later run, and a target that falls under 80% over its last ten
+runs is reported as reopened. Evidence accumulates from normal use instead of
+being bought up front.
+
+### When a cheaper tier disagrees
+
+When a cheaper tier passes a case that the scarce tier fails twice, that tier
+is marked untrusted for the problem class. Until the failing case is
+reproduced in the cheaper tier, as a regression case built from the run's
+recording, only baseline and recording runs are allowed on the scarce tier
+for that class. Scarce runs then repair the cheap tier instead of being spent
+on changes the cheap tier cannot judge.
+
+### Parking and the task graph
+
+What happens after a target is parked depends on where it sits among the
+other tasks.
+
+- If another ready task can use the resource, the agent runs that.
+- If the parked target blocks everything that could use the resource (a
+  linear chain, a project with one track), scarce runs on it stop. The agent
+  keeps working the target on cheaper tiers and notifies the human at once
+  with a short packet: what was tried, the graded numbers, and a specific
+  ask (a hand demonstration, a split point, or a decision to skip).
+
+For this to be computed and not guessed, each tracked task records what it
+needs and which scarce resource it uses, and a script lists the ready tasks
+per resource.
+
+### The ramp-up brief
+
+A new problem class needs a brief before its first non-baseline scarce run.
+A script checks that all seven parts are present. The human reviews briefs
+now and then; briefs do not wait for review.
+
+1. The acceptance verifier, its cost per run and the scarce resource.
+2. The cheaper tiers under it, what each can and cannot test, and one check
+   that each predicts the tier above.
+3. What state can be read cheaply, and a recorder so that every scarce run
+   leaves reusable data.
+4. A recorded hand demonstration as ground truth.
+5. The graded number a run reports.
+6. The shortest restore point to the hard spot.
+7. Stop rules and a budget.
+
+## Tokens
+
+### Order of savings
+
+1. Fewer wakes and smaller contexts: scripts own all waiting, a fresh agent
+   per stage with a handoff file, a context budget per role.
+2. A smaller model for bounded subagents.
+3. Secondary plans for bounded stages.
+4. A metered API, for specified bulk work only.
+
+Each step is judged by the meter before the next is taken.
+
+### Context budgets
+
+Each role has a context budget written in the rules. As starting values, a
+stage agent hands off and retires at 150k tokens of context, and a dispatcher
+compacts before any long wait. The cap is soft: the weekly report names every
+session over budget. Who watches a run is hard: see above.
+
+### Smaller models
+
+A role may move to a smaller model only if an automatic verifier or a schema
+checks its output. Each move is trialled in shadow for a week: the smaller
+model runs beside the current one and the verdicts are compared. A role that
+is itself a merge gate moves last, after its shadow agreement is measured.
+Design, re-plans and diagnosis of scarce-run failures stay on the largest
+model.
+
+### The meter
+
+Two headline numbers, from local session transcripts:
+
+- **Tokens per accepted result.** An accepted result is a merged pull request
+  or an accepted target. Rejected and abandoned attempts count in the
+  numerator.
+- **Tokens per scarce run.** Transcripts are joined to the ledger by worktree
+  and time, which ties the token question to the scarce-resource question:
+  a wasted run also burns the tokens of the agent that started and read it.
+
+Calls are attributed by worktree and branch to a pull request, and by
+subagent definition to a stage type. The report also lists volume by model,
+by main session against subagents, by context size per call, and the sessions
+over budget.
+
+## Lanes
+
+- **Roles.** The primary plan keeps work that needs judgment, design and
+  diagnosis. Secondary plans take bounded stages that have an automatic
+  verifier and can be handed over as files; `codex-dispatch` is the existing
+  example. A metered API is for specified bulk work, once the meter shows a
+  stage worth moving.
+- **Automation.** Each plan is reached only through its vendor's own CLI, on
+  the owner's machine, with at most one unattended run per plan at a time and
+  behind quota guards. No gateway or proxy sits on a plan login. Any fan-out
+  goes to an API key.
+
+## The human's view and team communication
+
+Several sessions and their subagents work at once, and from outside the human
+cannot tell what each is for, whether it is getting there, or what waits on
+them. Three scripts answer that without spending agent tokens, because they
+read only local files, `git` and the forge:
+
+- **The board** (`status-board.sh`): one terminal screen. What needs the
+  human, what is running, each project's branch and handoff age, open pull
+  requests, scarce targets.
+- **The team report** (`team-report.sh`): for each live session, its goal,
+  its state, evidence of progress (pull requests, commits, accepted runs),
+  its cost (calls, tokens, context) and a verdict by rule: on track, waiting
+  on the human, spinning, stale, idle but still waking, over budget. Sent
+  twice a day and printed on demand.
+- **The push** (`notify.sh`): a webhook to the human's phone for the few
+  events that need them now, with dedupe so that a loop cannot spam.
+
+The agent CLI's own session files are the source. They are not a documented
+interface, so every field is optional: a missing one costs a column, not the
+report. The sessions being reported on need no change and spend nothing.
+
+`team-communication.md` treats the sessions as a remote team. It gives each
+kind of information one channel, and says what every session owes so that
+the report can be read mechanically: a goal line, a last message that stands
+alone and ends with what the human must do, a claim before using anything
+shared, and no recurring wake without a stated cost and an end.
+
+The first run of a prototype report showed why. A session whose work had
+been paused for days still had a scheduled check firing every few minutes.
+Each firing re-read the full context and answered "nothing new", at about
+half the daily token volume of the busiest working session.
+
+## A model in a running loop
+
+Deliverables run without a model. The agent writes and repairs the code; the
+code does the repeats. During development, looks at expensive artifacts
+(frames, long logs, renders) go through one helper with a size cap and a
+count per run. Whether a domain uses a learned local detector is a decision
+for that domain's brief.
+
+## Core and project
+
+Following the three-layer model in `CLAUDE.md`:
+
+| Layer | Holds |
+|---|---|
+| Reusable (this repo) | The gate and ledger script, the hook that refuses a raw scarce-run command, the meter, the board, the team report and the push script, the brief template and its check, the ready-task script, and the rules that describe them. |
+| Project | A small config (the ledger path, thresholds, the patterns of the raw command), a result reader that turns the project's own run records into trial lines, its briefs, and the registration of the hook. |
+| Machine | The list of projects the board covers and the push webhook. Both live in the user's config folder, outside every repo. |
+
+The hook follows a pattern that has already worked for one guard: a wrapper
+is the only supported way to start the action, and the raw command is
+refused. An explicit environment override exists for the human.
+
+## What this design does not include
+
+- A router, a planner service or a capability registry. A checked-in rule
+  and a script cover the same decisions at this scale.
+- A gateway in front of the model CLIs, or any pooling of plan logins.
+- A learned routing policy. There is no outcome data to learn from yet; the
+  meter is what would produce it.
+- A model called from a shipped program at run time.
+
+## Build order
+
+1. The run ledger, the gate, the hook and script-watched runs, wired into the
+   first consuming project.
+2. In parallel, the meter.
+3. In parallel, the board and the push; then the team report, which reuses
+   the board's reading of sessions.
+4. The brief template and its check.
+5. The `needs` field in the tracker and the ready-task script.
+6. Context budgets per role and the first smaller-model shadow trials.
+7. A brief in the second project as the generality test; then the core is
+   frozen.
+8. Secondary lanes, judged by the meter.
+
+## Open
+
+- Every threshold is a starting value: three failures, 80% over ten runs,
+  150k of context, one week of shadow.
+- The streak rule does not catch a target that fails two runs in three with
+  a pass in between. A rate rule for targets not yet accepted may be needed.
+- A launch that produces many trials can exceed the streak limit before the
+  gate sees it. The project's own command needs a cap per launch, or the
+  watching script needs a safe way to stop it.
+- Whether a re-plan really names a different approach cannot be checked by a
+  script. The note is recorded so that a reviewer can.
+- How a plan's usage windows weight cached reads and model tiers is not
+  documented, so the meter reports token volume and not cost.
+- The team report's verdicts are rules over counts. They show effort and
+  output, not whether the work is good. If the rules prove too thin, a small
+  model may write a short reading from the report's facts, never from the
+  transcripts.
+- A session's goal is known exactly only when the session states one. Until
+  sessions follow `team-communication.md`, the report falls back to the
+  session's title and its latest recap.
