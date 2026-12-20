@@ -1,0 +1,45 @@
+# harness: template
+# ready-tasks.conf — settings for dev/lib/ready-tasks.sh (which tracked tasks
+# can run now, for each scarce resource). Copy this file to
+# dev/ready-tasks.conf and edit it. Rules: .agents/rules/task-graph.md.
+#
+# It is a shell file that the script sources: keep it to assignments. What it
+# sets wins over the environment, and a flag (--source) wins over both. Every
+# key has a default, so a project whose tasks are the issues of `origin`
+# needs no file at all.
+
+# Where the tasks are: `issues` (read with gh) or `file`.
+# Default: file when TASKS_FILE exists, else issues.
+#TASKS_SOURCE=issues
+
+# --- source: file ---
+# A tab-separated file. The first line is the header, each later line a task,
+# and file order is priority order:
+#   id <TAB> title <TAB> state <TAB> needs <TAB> resource <TAB> targets <TAB> lane
+#   alpha-1 <TAB> Bring up the bench <TAB> done
+#   alpha-2 <TAB> Calibrate stage two <TAB> open <TAB> alpha-1 <TAB> device-a <TAB> a.02
+# state is open, done or dropped. needs, resource and targets are
+# comma-separated lists; trailing empty columns may be left out.
+# A relative path starts at the worktree's top folder. Every worktree should
+# see the same tasks: keep the file on the default branch, or give a path
+# outside the worktrees.
+#TASKS_FILE=dev/tasks.tsv
+
+# --- source: issues ---
+# The repository whose issues are the tasks. Default: the slug of `origin`.
+#TASKS_REPO=owner/repo
+
+# List only issues with this label. A Needs line may still name any issue.
+#TASKS_LABEL=task
+
+# How many issues to read, newest first. A need on an issue past the limit
+# shows as unknown, and the script says when the limit was reached.
+#TASKS_LIMIT=500
+
+# Seconds the issue list is kept under
+# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/ready-tasks/ before gh is
+# asked again. --refresh asks now; 0 keeps nothing.
+#TASKS_CACHE_SEC=120
+
+# The ledger of parked targets is not set here. It is the one
+# dev/lib/scarce-run.sh writes: SCARCE_LEDGER in dev/scarce-run.conf.

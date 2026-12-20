@@ -16,6 +16,8 @@ on:
       - 'bin/test-agent-harness-sync.sh'
       - 'dev/lib/session-brief.sh'
       - 'bin/test-session-brief.sh'
+      - 'dev/lib/ready-tasks.sh'
+      - 'bin/test-ready-tasks.sh'
 
 jobs:
   check-harness:
@@ -41,3 +43,6 @@ jobs:
       - name: Test session-brief.sh
         if: hashFiles('bin/test-session-brief.sh') != ''
         run: sh bin/test-session-brief.sh
+      - name: Test ready-tasks.sh
+        if: hashFiles('bin/test-ready-tasks.sh') != ''
+        run: sh bin/test-ready-tasks.sh
