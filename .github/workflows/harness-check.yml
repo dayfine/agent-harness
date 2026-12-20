@@ -16,6 +16,10 @@ on:
       - 'bin/test-agent-harness-sync.sh'
       - 'dev/lib/session-brief.sh'
       - 'bin/test-session-brief.sh'
+      - 'dev/lib/token-meter.sh'
+      - 'dev/lib/token_meter.py'
+      - 'bin/test-token-meter.sh'
+      - 'dev/lib/*_test.py'
 
 jobs:
   check-harness:
@@ -41,3 +45,9 @@ jobs:
       - name: Test session-brief.sh
         if: hashFiles('bin/test-session-brief.sh') != ''
         run: sh bin/test-session-brief.sh
+      - name: Test token-meter.sh
+        if: hashFiles('bin/test-token-meter.sh') != ''
+        run: sh bin/test-token-meter.sh
+      - name: Python unit tests (dev/lib/*_test.py)
+        if: hashFiles('dev/lib/*_test.py') != ''
+        run: for t in dev/lib/*_test.py; do echo "== $t"; python3 -B "$t" || exit 1; done
