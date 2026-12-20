@@ -19,7 +19,7 @@ on:
       - 'dev/lib/token-meter.sh'
       - 'dev/lib/token_meter.py'
       - 'bin/test-token-meter.sh'
-      - 'bin/test_token_meter.py'
+      - 'dev/lib/*_test.py'
 
 jobs:
   check-harness:
@@ -48,6 +48,6 @@ jobs:
       - name: Test token-meter.sh
         if: hashFiles('bin/test-token-meter.sh') != ''
         run: sh bin/test-token-meter.sh
-      - name: Test token_meter.py
-        if: hashFiles('bin/test_token_meter.py') != ''
-        run: python3 -B bin/test_token_meter.py
+      - name: Python unit tests (dev/lib/*_test.py)
+        if: hashFiles('dev/lib/*_test.py') != ''
+        run: for t in dev/lib/*_test.py; do echo "== $t"; python3 -B "$t" || exit 1; done

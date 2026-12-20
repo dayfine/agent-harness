@@ -2,7 +2,7 @@
 # End-to-end smoke test of dev/lib/token-meter.sh: the wrapper finds its
 # Python from anywhere, one full run writes every section, and the options
 # that touch files, the environment and exit codes work. The logic itself is
-# tested function by function in bin/test_token_meter.py.
+# tested function by function in dev/lib/token_meter_test.py.
 # Offline: invented transcripts, ledger and quota log in a temp dir, a
 # throwaway git repo for the project filter, a fake gh on PATH. The state
 # folder is a temp dir too, so a quota log of this machine is never read.

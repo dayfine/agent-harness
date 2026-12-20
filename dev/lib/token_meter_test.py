@@ -4,13 +4,13 @@
 Standard library only. Small invented inputs: calls built in memory, and a
 few transcript, ledger and quota files in a temp dir where a reader needs a
 file. bin/test-token-meter.sh is the end-to-end smoke test of the wrapper.
-Run with: python3 -B bin/test_token_meter.py
+Run with: python3 -B dev/lib/token_meter_test.py
 """
 import contextlib, io, json, os, sys, tempfile, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dev", "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import token_meter as tm  # noqa: E402
 
 def T(s):

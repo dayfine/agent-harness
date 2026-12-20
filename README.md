@@ -255,7 +255,7 @@ skipped when unset or not found). Test: `sh bin/test-session-brief.sh`.
 Each script in `dev/lib/` and `bin/` has its test in `bin/test-<name>.sh`, and
 `.github/workflows/harness-check.yml` runs them all. When a script's logic lives
 in a Python file (`dev/lib/token_meter.py` behind `token-meter.sh`), that logic is
-tested function by function with `unittest` in `bin/test_<name>.py` (standard
+tested function by function with `unittest` in `dev/lib/<name>_test.py`, beside the module (standard
 library only; run it with `python3 -B` so it leaves no `__pycache__`), and the
 `.sh` test is only an end-to-end smoke test of the entry point and the output as
 a whole.

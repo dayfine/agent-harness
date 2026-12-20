@@ -5,7 +5,7 @@
 Run it through token-meter.sh, whose header is the manual (usage, sections,
 environment, exit codes). Standard library only. Importing it runs nothing:
 main() reads the transcripts and writes the report, and the parts it uses are
-functions and classes that bin/test_token_meter.py tests one by one.
+functions and classes that dev/lib/token_meter_test.py tests one by one.
 """
 import argparse, bisect, collections, datetime, json, os, re, subprocess, sys, time
 
