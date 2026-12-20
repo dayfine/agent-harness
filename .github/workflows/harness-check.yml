@@ -5,21 +5,9 @@ on:
   pull_request:
     paths:
       - '.agents/**'
-      - 'bin/agent-harness-check.sh'
-      - 'bin/agent-standing-rules-check.sh'
-      - 'bin/test-agent-standing-rules-check.sh'
-      - 'dev/lib/chain-runner.sh'
-      - 'dev/lib/wait-pr-checks.sh'
-      - 'bin/test-chain-runner.sh'
-      - 'bin/test-wait-pr-checks.sh'
-      - 'bin/agent-harness-sync.sh'
-      - 'bin/test-agent-harness-sync.sh'
-      - 'dev/lib/session-brief.sh'
-      - 'bin/test-session-brief.sh'
-      - 'dev/lib/token-meter.sh'
-      - 'dev/lib/token_meter.py'
-      - 'bin/test-token-meter.sh'
-      - 'dev/lib/*_test.py'
+      - 'bin/**'
+      - 'dev/lib/**'
+      - '.github/workflows/harness-check.yml'
 
 jobs:
   check-harness:
@@ -30,24 +18,21 @@ jobs:
         run: sh bin/agent-harness-check.sh
       - name: Run agent-standing-rules-check.sh
         run: sh bin/agent-standing-rules-check.sh
-      - name: Test agent-standing-rules-check.sh
-        if: hashFiles('bin/test-agent-standing-rules-check.sh') != ''
-        run: sh bin/test-agent-standing-rules-check.sh
-      - name: Test chain-runner.sh
-        if: hashFiles('bin/test-chain-runner.sh') != ''
-        run: sh bin/test-chain-runner.sh
-      - name: Test wait-pr-checks.sh
-        if: hashFiles('bin/test-wait-pr-checks.sh') != ''
-        run: sh bin/test-wait-pr-checks.sh
-      - name: Test agent-harness-sync.sh
-        if: hashFiles('bin/test-agent-harness-sync.sh') != ''
-        run: sh bin/test-agent-harness-sync.sh
-      - name: Test session-brief.sh
-        if: hashFiles('bin/test-session-brief.sh') != ''
-        run: sh bin/test-session-brief.sh
-      - name: Test token-meter.sh
-        if: hashFiles('bin/test-token-meter.sh') != ''
-        run: sh bin/test-token-meter.sh
+      # Every test is found by its name, so a new script adds no line here:
+      # bin/test-<name>.sh for a script, dev/lib/<name>_test.py for a Python module.
+      # A project that syncs this workflow without the harness's own tests runs none.
+      - name: Shell tests (bin/test-*.sh)
+        run: |
+          for t in bin/test-*.sh; do
+            [ -e "$t" ] || continue
+            echo "::group::$t"
+            sh "$t" || { echo "::endgroup::"; echo "FAILED: $t"; exit 1; }
+            echo "::endgroup::"
+          done
       - name: Python unit tests (dev/lib/*_test.py)
-        if: hashFiles('dev/lib/*_test.py') != ''
-        run: for t in dev/lib/*_test.py; do echo "== $t"; python3 -B "$t" || exit 1; done
+        run: |
+          for t in dev/lib/*_test.py; do
+            [ -e "$t" ] || continue
+            echo "== $t"
+            python3 -B "$t" || exit 1
+          done
