@@ -157,6 +157,20 @@ pattern (per dispatch, plus the dispatcher's wakes). The pattern pays when
 tokens per step fall; if a chain has few waits and short stages, one agent
 may still be cheaper.
 
+`dev/lib/token-meter.sh` takes the reading from Claude Code's local
+transcripts, with no service to run: `sh dev/lib/token-meter.sh --days 7`
+prints one markdown report for the current repo and its worktrees. It shows
+both factors (calls by context size, and the sessions whose peak context
+passed `--budget`, default 150k) and who spent what: by model, main session
+or subagent type. Two flags turn volume into a price per result:
+
+- **`--prs`:** tokens per merged pull request; branches whose PR was closed
+  or never opened count against the merged ones.
+- **`--ledger FILE`:** tokens per launch and per trial of a scarce verifier
+  (a shared device, a slow job), from a ledger of its runs.
+
+The numbers are token volumes, not costs: a cache read counts in full.
+
 ## What a reviewer can check
 
 - **C1.** No agent definition or brief tells a subagent to wait for CI or

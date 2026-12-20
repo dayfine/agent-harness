@@ -16,6 +16,8 @@ on:
       - 'bin/test-agent-harness-sync.sh'
       - 'dev/lib/session-brief.sh'
       - 'bin/test-session-brief.sh'
+      - 'dev/lib/token-meter.sh'
+      - 'bin/test-token-meter.sh'
 
 jobs:
   check-harness:
@@ -41,3 +43,6 @@ jobs:
       - name: Test session-brief.sh
         if: hashFiles('bin/test-session-brief.sh') != ''
         run: sh bin/test-session-brief.sh
+      - name: Test token-meter.sh
+        if: hashFiles('bin/test-token-meter.sh') != ''
+        run: sh bin/test-token-meter.sh
