@@ -30,6 +30,7 @@ your project.
     standing-rules.md          — the block every dispatched agent definition carries
     long-chain-ownership.md    — scripts wait, agents decide: runner, handoff, CI waits, budgets
     memory-consolidation.md    — "dreaming": curate the memory store on a churn-adaptive cadence; cross-repo tiers
+    scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking; agents read verdicts
   standing-rules.conf          — which agents must carry which standing-rules roles
 .claude/skills/
   pr-tree/SKILL.md             — "print the PR tree and queue"; runs dev/lib/pr-tree.sh
@@ -51,6 +52,9 @@ dev/
   lib/codex-quota.sh           — Codex 5-hour / weekly usage, with --guard exits for pacing
   lib/codex-push.sh            — the only push Codex runs: current codex/* branch to origin
   lib/memory-dream-due.sh      — is a memory pass due? floor / ceiling / churn / index-fill (config: dev/memory-dream.conf)
+  lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused (config: dev/scarce-run.conf)
+  lib/scarce-run-hook.sh       — PreToolUse hook: refuses the raw scarce-run command outside scarce-run.sh
+  scarce-run.conf.example      — example config for the two scripts above
   plans/README.md              — conventions for `dev/plans/<feature>-<YYYY-MM-DD>.md` files
   status/_index.md             — skeleton index of tracked work
 ```

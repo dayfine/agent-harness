@@ -1,0 +1,122 @@
+---
+harness: reusable
+---
+
+# Scarce runs — a gate decides, a script watches, the agent reads a verdict
+
+Some acceptance checks run only on a resource there is one of: a serial,
+real-time device, a test bench, a licensed seat. Its runs limit the whole
+project, so each one has to answer a question. This file says how such a run
+is started, when it is refused, and what to do then.
+
+Written rules were not enough. In the source project they said "one
+hypothesis per run" and "stop after about ten runs", and one target still ran
+55 times, with about 50 failures at the same step. So the limits live in a
+script, `dev/lib/scarce-run.sh`, and a hook refuses the raw command outside it.
+
+| word | meaning |
+|---|---|
+| scarce verifier | the acceptance check whose runs are the limiting resource |
+| trial | one run of it: `pass`, `fail` at a step, or `aborted` |
+| launch | one command an agent starts; it may produce several trials |
+| target | the thing being verified, for example one checkpoint |
+| resource | the device a launch occupies |
+| ledger | the append-only record of every launch, trial, re-plan and parking |
+| gate | the check that allows or refuses a launch, from the ledger alone |
+
+## Starting a run
+
+```sh
+sh dev/lib/scarce-run.sh run --target <target> --kind probe \
+  --question "<what this run answers>" --prediction "<the result you expect>" \
+  --change "<the one thing changed since the last run>" -- <command>
+```
+
+`--kind` says why the run exists: `probe` tests one hypothesis, `baseline`
+measures the current state before a change, `verification` counts toward
+acceptance, `recording` captures a run for the cheaper tiers.
+
+- **One launch, one question.** If you cannot write the prediction, the run is
+  not ready. Think, or ask a cheaper tier first.
+- **Keep launches small while a target fails.** A launch of N trials can record
+  N failures before the gate sees one.
+- **Give failures a number.** A probe or baseline carries a graded number
+  (`--measure`, or `amend` afterwards) that says how far the run got: steps
+  completed, distance to the goal, size of the error. A bare "fail" does not
+  say whether the change helped.
+
+## The gate
+
+A refusal exits 3 and prints the rule and the fix. Do what it says.
+
+| | a launch is refused when | cleared by |
+|---|---|---|
+| G1 | a probe has no question, prediction or change | stating them |
+| G2 | **streak stop**: the target's last `SCARCE_STREAK_LIMIT` (3) trials failed at the same step, over all kinds, aborted trials skipped | a re-plan |
+| G3 | **parked**: the target is stopped again and has used its re-plans (`SCARCE_REPLAN_LIMIT`, 1) | the human |
+| G4 | the target's latest probe or baseline launch has a trial with no graded number | `amend` |
+| G5 | a launch on the same target or the same resource is not closed | waiting, or `close` when it is dead |
+
+A pass resets the streak, not the re-plan count. That count resets only on
+acceptance (`SCARCE_ACCEPT_PASSES`, 3 passes in a row) or when the human
+unparks, so a flaky target cannot loop through stop, re-plan and a lucky pass.
+`status` also reports an accepted target as reopened when its pass rate over
+the last `SCARCE_RATE_WINDOW` trials is under `SCARCE_RATE_FLOOR` percent.
+That is a report, never a refusal.
+
+Every threshold is a starting value. Tune it in `dev/scarce-run.conf` from
+what the ledger shows, not in the middle of a streak.
+
+## Stopped: write a re-plan
+
+`scarce-run.sh replan --target T --approach <approach> --note "..."` clears
+the stop. The note names a **different approach**:
+
+- `split`: cut the target at a state that can be checked, and verify the parts.
+- `cheaper-tier`: move the question to a cheaper tier (a simulator, a replay
+  of recorded runs, a unit test) and come back with its answer.
+- `hand-demo`: ask the human for a hand demonstration and work from its record.
+- `other`: say what.
+
+**Another parameter change is not a re-plan.** A new timing, threshold or
+retry count is the same approach with a different number. If the note could
+be the `--change` of one more probe, it is not a re-plan.
+
+## Parked: take another task
+
+- **Do not bypass.** No raw command, no new name for the same target, no other
+  ledger or config, no `SCARCE_RUN_HUMAN=1`. Only the human unparks.
+- **Pick another ready task that can use the resource.** A task is ready when
+  everything it needs is done. Tasks that need the parked target wait with it.
+  The device should not idle because one target is parked.
+- **If nothing else can use the resource,** keep working the target on the
+  cheaper tiers, and notify the human with a short packet: what was tried
+  (the approaches, not a list of runs), the graded numbers, and the ask (a hand
+  demonstration, a decision to split or drop the target, an unpark).
+
+## Scripts watch runs, agents read verdicts
+
+`run` waits on the command and keeps its output in a log file. Start it as a
+background task and do not poll it. When it exits, read the verdict: the
+trials, each target's state, the command to run next. Open the log only to
+explain a failing step, and read only that part. A model that watches a run
+pays its whole context on every look (`long-chain-ownership.md`). `run` exits
+0 when every trial passed and 10 when one failed, so it is also a chain step.
+
+A run the human starts by hand is exempt: the hook does not see it and the
+gate is not asked. `SCARCE_RUN_HUMAN=1` in front of a command is the human's
+override. An agent types it only when the human asked for that run.
+
+To set it up, copy `dev/scarce-run.conf.example` to `dev/scarce-run.conf`, list
+the raw commands in `SCARCE_RAW_PATTERNS`, and register `dev/lib/scarce-run-hook.sh`
+as a PreToolUse hook on the Bash tool (its header has the snippet). A project
+script that cannot wrap its command in `run` calls `open`, `trial` and `close`.
+
+## What a reviewer can check
+
+- **S1.** No agent definition, brief, skill or script starts the raw command outside `scarce-run.sh`.
+- **S2.** Every probe in the ledger has a question, a prediction, a change and a graded number.
+- **S3.** Each re-plan note names a different approach, not a parameter value.
+- **S4.** No `unpark` and no `SCARCE_RUN_HUMAN=1` came from an agent without the human's request.
+- **S5.** The ledger is outside every worktree, and nothing rewrites or deletes its lines.
+- **S6.** No agent polls a running launch or reads a whole log.

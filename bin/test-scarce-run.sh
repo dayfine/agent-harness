@@ -1,0 +1,443 @@
+#!/bin/sh
+# Tests for dev/lib/scarce-run.sh and dev/lib/scarce-run-hook.sh. The ledger,
+# the logs and every config live in a temp dir; the real state directory is
+# never touched. Needs git and python3 (the hook reads JSON with it).
+# Run with: sh bin/test-scarce-run.sh    (TEST_SH=dash to run the scripts under dash)
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SR="$SCRIPT_DIR/../dev/lib/scarce-run.sh"
+HOOK="$SCRIPT_DIR/../dev/lib/scarce-run-hook.sh"
+SH=${TEST_SH:-sh}
+PASS=0
+FAIL=0
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+HEADER=$(printf 'time\tevent\tid\tresource\ttarget\tkind\tresult\tat\tmeasure\tcwd\tsession\tquestion\tprediction\tchange\tnote')
+
+ok() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
+bad() { echo "  FAIL: $1"; FAIL=$((FAIL + 1)); }
+check() { # label, shell condition
+  if eval "$2"; then ok "$1"; else bad "$1 [$2]"; fi
+}
+
+# A fresh scenario: its own ledger and config. Extra arguments are config
+# lines. The result command replays $D/results, which sr empties after each
+# call, so what a test writes there counts for one launch.
+new() {
+  D="$T/$1"
+  shift
+  mkdir -p "$D/repo"
+  : > "$D/results"
+  CONF="$D/conf"
+  LEDGER="$D/state/ledger.tsv"
+  {
+    echo "SCARCE_LEDGER='$LEDGER'"
+    echo "SCARCE_RESULT_CMD='cat \"$D/results\"'"
+    printf '%s\n' "$@"
+  } > "$CONF"
+}
+
+sr() { # scarce-run.sh arguments; sets RC, both streams in $D/out. Env for one call: RUN_ENV="X=1 Y=2"
+  RC=0
+  # shellcheck disable=SC2086
+  (cd "$D/repo" && env HOME="$T/home" XDG_STATE_HOME="$T/xdg" SCARCE_SESSION= CLAUDE_CODE_SESSION_ID= \
+    SCARCE_RUN_CONF="$CONF" ${RUN_ENV:-} "$SH" "$SR" "$@") > "$D/out" 2>&1 || RC=$?
+  RUN_ENV=
+  : > "$D/results"
+}
+
+fails() { # target, step [, times]: launches whose one trial fails at the step
+  left=${3:-1}
+  while [ "$left" -gt 0 ]; do
+    printf '%s\tfail\t%s\t\tmissed\n' "$1" "$2" > "$D/results"
+    sr run --target "$1" --kind verification -- false
+    left=$((left - 1))
+  done
+}
+
+passes() { # target [, times]
+  left=${2:-1}
+  while [ "$left" -gt 0 ]; do
+    sr run --target "$1" --kind verification -- true
+    left=$((left - 1))
+  done
+}
+
+allowed() { # target: the gate alone
+  sr check --target "$1" --kind verification
+  [ "$RC" -eq 0 ]
+}
+
+replan() { sr replan --target "$1" --approach split --note "split the walk at the door and verify each half"; }
+out_has() { grep -q -- "$1" "$D/out"; }
+events() { awk -F '\t' -v e="$1" '$2 == e { n++ } END { print n + 0 }' "$LEDGER"; }
+field() { # event, field number: that field of the last such event
+  awk -F '\t' -v e="$1" -v f="$2" '$2 == e { v = $f } END { print v }' "$LEDGER"
+}
+fields_ok() { awk -F '\t' 'NF != 15 { bad = 1 } END { exit bad }' "$LEDGER"; }
+
+echo "scarce-run: usage"
+new usage
+sr
+check "no command: exit 4" '[ "$RC" -eq 4 ]'
+sr --help
+check "--help prints the usage" '[ "$RC" -eq 0 ] && out_has "scarce-run.sh run "'
+helps=0
+for c in run check open trial close amend replan unpark status; do
+  sr "$c" --help
+  if [ "$RC" -eq 0 ] && out_has "scarce-run.sh run "; then helps=$((helps + 1)); fi
+done
+check "--help on every command" '[ "$helps" -eq 9 ]'
+sr run --target a --kind verification
+check "run without a command: exit 4" '[ "$RC" -eq 4 ]'
+sr run --kind verification -- true
+check "no target: exit 4" '[ "$RC" -eq 4 ]'
+sr run --target a --kind sometimes -- true
+check "unknown kind: exit 4" '[ "$RC" -eq 4 ]'
+sr run --target "a b" --kind verification -- true
+check "a target with a blank: exit 4" '[ "$RC" -eq 4 ]'
+sr run --target a --kind baseline --measure high -- true
+check "a measure that is not a number: exit 4" '[ "$RC" -eq 4 ]'
+check "usage errors record nothing" '[ ! -e "$LEDGER" ]'
+
+echo "scarce-run: run"
+new run
+RUN_ENV="SCARCE_SESSION=sess-1"
+sr run --target cp-1 --kind verification --resource dev-a -- sh -c 'echo RAW-OUT; echo RAW-ERR >&2'
+check "passing run: exit 0" '[ "$RC" -eq 0 ]'
+check "prints the verdict, not the raw output" 'out_has "^scarce-run .*: kind=verification exit=0 trials=1" && out_has "trial cp-1  pass" && ! out_has RAW-'
+check "verdict gives the target state" 'out_has "^target cp-1: open (streak 0/3"'
+log=$(sed -n 's/^log: //p' "$D/out")
+check "raw output went to the log the verdict names" '[ "$log" = "$D/state/logs/$(field open 3).log" ] && grep -q RAW-OUT "$log" && grep -q RAW-ERR "$log"'
+check "verdict is at most 12 lines" '[ "$(wc -l < "$D/out")" -le 12 ]'
+check "ledger: the header, then open, trial, close" '[ "$(sed -n 1p "$LEDGER")" = "$HEADER" ] && [ "$(awk -F "\t" "NR > 1 { printf \"%s \", \$2 }" "$LEDGER")" = "open trial close " ]'
+check "open line: id, resource, kind, cwd, session" 'field open 3 | grep -E -q "^[0-9]{8}T[0-9]{6}Z-[0-9]+$" && [ "$(field open 4)" = dev-a ] && [ "$(field open 6)" = verification ] && [ "$(field open 10)" = "$D/repo" ] && [ "$(field open 11)" = sess-1 ]'
+check "times are UTC stamps" 'field close 1 | grep -E -q "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"'
+RUN_ENV="CLAUDE_CODE_SESSION_ID=cc-1"
+sr run --target cp-2 --kind verification -- sh -c 'exit 7'
+check "failing run: exit 10, one fail at step exit, close says exit=7" '[ "$RC" -eq 10 ] && [ "$(field trial 7)" = fail ] && [ "$(field trial 8)" = exit ] && [ "$(field close 15)" = "exit=7" ]'
+check "session falls back to the Claude Code session id" '[ "$(field open 11)" = cc-1 ]'
+sr run --target cp-3 --kind verification -- no-such-command-xyz
+check "a command that cannot start is aborted, not failed: exit 1" '[ "$RC" -eq 1 ] && [ "$(field trial 7)" = aborted ]'
+sr run --target cp-4 --kind probe --question "$(printf 'one\ttwo\nthree')" --prediction p --change c --measure 1 -- true
+check "tabs and newlines in text become spaces" '[ "$(field open 12)" = "one two three" ]'
+check "every line has 15 fields" 'fields_ok'
+
+echo "scarce-run: G1 probe"
+new g1
+sr run --target cp-1 --kind probe --question "does the door open" -- true
+check "probe without prediction and change: refused, exit 3" '[ "$RC" -eq 3 ] && out_has "refused \[G1\] a probe needs --prediction, --change"'
+check "a refused launch is not recorded" '[ "$(events open)" -eq 0 ]'
+sr check --target cp-1 --kind probe
+check "check is the gate alone: exit 3" '[ "$RC" -eq 3 ] && out_has "\[G1\]"'
+sr check --target cp-1 --kind verification
+check "other kinds need no question: exit 0" '[ "$RC" -eq 0 ] && out_has "^allowed"'
+sr run --target cp-1 --kind probe --question "does the door open" --prediction "yes, within 2 s" --change "wait 2 s first" --measure 0.5 -- true
+check "a full probe runs and records its question" '[ "$RC" -eq 0 ] && [ "$(field open 12)" = "does the door open" ] && [ "$(field open 13)" = "yes, within 2 s" ] && [ "$(field open 14)" = "wait 2 s first" ]'
+
+echo "scarce-run: G2 streak stop"
+new streak
+fails cp-1 walk 2
+check "two same-step fails: still allowed" 'allowed cp-1'
+fails cp-1 walk
+check "the third verdict says STOPPED and gives the replan command" 'out_has "^target cp-1: STOPPED (streak 3/3 at walk" && out_has "scarce-run.sh replan --target cp-1 --approach"'
+sr run --target cp-1 --kind verification -- true
+check "three same-step fails stop the target: exit 3, G2" '[ "$RC" -eq 3 ] && out_has "refused \[G2\] cp-1 is STOPPED"'
+check "the refused launch did not run" '[ "$(events open)" -eq 3 ]'
+check "another target is not stopped" 'allowed cp-2'
+new reset
+fails cp-1 walk 2
+passes cp-1
+fails cp-1 walk 2
+check "a pass resets the streak" 'allowed cp-1'
+new steps
+fails cp-1 walk
+fails cp-1 door
+fails cp-1 walk
+fails cp-1 door
+check "different steps do not form a streak" 'allowed cp-1'
+new aborted
+fails cp-1 walk 2
+printf 'cp-1\taborted\t\t\tdevice busy\n' > "$D/results"
+sr run --target cp-1 --kind verification -- false
+check "an aborted trial alone: exit 1" '[ "$RC" -eq 1 ]'
+check "aborted trials are skipped: the streak holds at 2" 'allowed cp-1 && out_has "streak 2/3 at walk"'
+fails cp-1 walk
+check "and the next same-step fail stops the target" '! allowed cp-1'
+new pinned "SCARCE_STREAK_LIMIT=2"
+fails cp-1 walk 2
+RUN_ENV="SCARCE_STREAK_LIMIT=99"
+sr check --target cp-1 --kind verification
+check "the config file wins over the environment" '[ "$RC" -eq 3 ] && out_has "streak 2/2"'
+
+echo "scarce-run: re-plan and G3 parking"
+new replan
+fails cp-1 walk 3
+sr replan --target cp-1 --approach split --note "retry slower"
+check "a re-plan note under 20 characters: exit 4" '[ "$RC" -eq 4 ] && [ "$(events replan)" -eq 0 ]'
+sr replan --target cp-1 --approach tweak --note "split the walk at the door and verify each half"
+check "unknown approach: exit 4" '[ "$RC" -eq 4 ]'
+replan cp-1
+check "re-plan recorded with its approach and note" '[ "$RC" -eq 0 ] && [ "$(field replan 6)" = split ] && [ "$(field replan 15)" = "split the walk at the door and verify each half" ] && [ -z "$(field replan 3)" ]'
+check "a re-plan clears the stop" 'allowed cp-1'
+fails cp-1 door 3
+check "a second stop after the re-plan parks the target" 'out_has "^target cp-1: PARKED" && [ "$(events park)" -eq 1 ]'
+sr run --target cp-1 --kind verification -- true
+check "parked: exit 3, G3" '[ "$RC" -eq 3 ] && out_has "refused \[G3\] cp-1 is PARKED"'
+replan cp-1
+check "a re-plan does not clear parking: exit 3" '[ "$RC" -eq 3 ] && [ "$(events replan)" -eq 1 ]'
+sr unpark --target cp-1 --note "watched it by hand; the door timing was off"
+check "unpark without SCARCE_RUN_HUMAN=1: exit 3" '[ "$RC" -eq 3 ] && [ "$(events unpark)" -eq 0 ]'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+sr unpark --target cp-1 --note "watched it by hand; the door timing was off"
+check "the human unparks" '[ "$RC" -eq 0 ] && [ "$(events unpark)" -eq 1 ]'
+check "after unpark the target is open" 'allowed cp-1'
+check "park was appended once" '[ "$(events park)" -eq 1 ]'
+fails cp-1 door 3
+sr check --target cp-1 --kind verification
+check "unpark resets the re-plan count: the next stop is a stop" '[ "$RC" -eq 3 ] && out_has "\[G2\]" && [ "$(events park)" -eq 1 ]'
+new lucky
+fails cp-1 walk 3
+replan cp-1
+passes cp-1
+replan cp-1
+check "a second re-plan before acceptance is refused" '[ "$RC" -eq 3 ] && [ "$(events replan)" -eq 1 ]'
+fails cp-1 walk 3
+sr check --target cp-1 --kind verification
+check "a single lucky pass does not reset the re-plan count: parked" '[ "$RC" -eq 3 ] && out_has "\[G3\]" && [ "$(events park)" -eq 1 ]'
+new accepted
+fails cp-1 walk 3
+replan cp-1
+passes cp-1 3
+check "three passes in a row: the verdict says accepted" 'out_has "passes in a row 3/3), accepted"'
+fails cp-1 walk 3
+sr check --target cp-1 --kind verification
+check "acceptance resets the re-plan count: stopped, not parked" '[ "$RC" -eq 3 ] && out_has "\[G2\]" && [ "$(events park)" -eq 0 ]'
+
+echo "scarce-run: G4 graded number"
+new measure
+sr run --target cp-1 --kind probe --question q --prediction p --change c -- false
+id=$(field open 3)
+check "a probe with no number: the verdict gives the amend command" 'out_has "scarce-run.sh amend $id --target cp-1 --measure N"'
+sr run --target cp-1 --kind verification -- true
+check "the next launch is refused: exit 3, G4" '[ "$RC" -eq 3 ] && out_has "refused \[G4\] cp-1: launch $id"'
+sr amend "$id" --target cp-2 --measure 3
+check "amend for a target the launch did not run: exit 4" '[ "$RC" -eq 4 ]'
+sr amend "$id" --target cp-1 --measure 0.4 --note "reached the door: 0.4 of the route"
+check "amend recorded" '[ "$RC" -eq 0 ] && [ "$(field amend 3)" = "$id" ] && [ "$(field amend 9)" = 0.4 ]'
+check "amend clears it" 'allowed cp-1'
+sr run --target cp-1 --kind baseline --measure 7 -- true
+check "--measure on run fills a single trial" '[ "$(field trial 9)" = 7 ] && allowed cp-1'
+sr run --target cp-1 --kind verification -- true
+check "a verification needs no graded number" 'allowed cp-1'
+
+echo "scarce-run: G5 and open / trial / close"
+new split
+sr open --target cp-1 --kind verification --resource dev-a
+id=$(cat "$D/out")
+check "open prints the launch id" '[ "$RC" -eq 0 ] && [ "$id" = "$(field open 3)" ]'
+sr run --target cp-1 --kind verification --resource dev-b -- true
+check "an unclosed launch on the same target refuses: G5 with id and age" '[ "$RC" -eq 3 ] && out_has "refused \[G5\] launch $id is not closed" && out_has "age [0-9]*s"'
+sr run --target cp-2 --kind verification --resource dev-a -- true
+check "an unclosed launch on the same resource refuses" '[ "$RC" -eq 3 ] && out_has "\[G5\]"'
+sr check --target cp-2 --kind verification --resource dev-b
+check "another target on another resource is allowed" '[ "$RC" -eq 0 ]'
+sr status
+check "status lists the open launch" 'out_has "^open launch $id: resource dev-a, targets cp-1"'
+sr trial "$id" --target cp-1 --result fail --at walk --measure 2 --note "stopped short"
+check "trial recorded under the launch" '[ "$RC" -eq 0 ] && [ "$(field trial 3)" = "$id" ] && [ "$(field trial 6)" = verification ] && [ "$(field trial 8)" = walk ]'
+sr close "$id" --exit 1
+check "close prints the verdict: exit 10" '[ "$RC" -eq 10 ] && out_has "trial cp-1  fail  at=walk  measure=2" && [ "$(field close 15)" = "exit=1" ]'
+sr close "$id"
+check "closing twice: exit 4" '[ "$RC" -eq 4 ]'
+sr trial "$id" --target cp-1 --result pass
+check "a trial on a closed launch: exit 4" '[ "$RC" -eq 4 ]'
+sr trial 20000101T000000Z-1 --target cp-1 --result pass
+check "a trial on an unknown launch: exit 4" '[ "$RC" -eq 4 ]'
+sr check --target cp-2 --kind verification --resource dev-a
+check "after close the resource is free" '[ "$RC" -eq 0 ]'
+sr open --target cp-2 --kind verification
+sr close "$(cat "$D/out")"
+check "close with no result records an aborted trial: exit 1, exit=-1" '[ "$RC" -eq 1 ] && [ "$(field trial 7)" = aborted ] && [ "$(field close 15)" = "exit=-1" ]'
+sr open --target cp-2 --kind verification
+sr close "$(cat "$D/out")" --exit 0
+check "close --exit 0 with no trial records a pass: exit 0" '[ "$RC" -eq 0 ] && [ "$(field trial 7)" = pass ]'
+check "every line has 15 fields" 'fields_ok'
+
+echo "scarce-run: result command"
+new results "SCARCE_RESULT_CMD='sh \"$T/results/result.sh\"'"
+cat > "$D/result.sh" << EOF
+env | grep '^SCARCE_' > "$D/env"
+printf 'cp-1\tpass\tignored\t1\t\n'
+printf 'cp-1\tfail\twalk\t0.5\tstopped short of the door\n'
+printf 'cp-2\tfail\tdoor\t\tnever opened\n'
+printf 'cp-2\tmaybe\t\t\tnot a result\n'
+EOF
+sr run --target cp-1 --target cp-2 --kind verification -- sh -c 'exit 4'
+check "several result lines: one trial each, exit 10 as one failed" '[ "$RC" -eq 10 ] && [ "$(events trial)" -eq 3 ] && [ "$(events open)" -eq 2 ]'
+check "verdict lists each trial and each target" 'out_has "trial cp-1  pass  at=-  measure=1" && out_has "trial cp-1  fail  at=walk  measure=0.5" && out_has "trial cp-2  fail  at=door  measure=-" && out_has "^target cp-1: open" && out_has "^target cp-2: open"'
+check "a malformed result line is dropped and noted" 'out_has "^note: 1 result line(s) ignored"'
+check "the reason is the trial note" '[ "$(field trial 15)" = "never opened" ]'
+check "the result command saw the launch" 'grep -q "^SCARCE_RUN_ID=$(field open 3)\$" "$D/env" && grep -q "^SCARCE_TARGETS=cp-1 cp-2\$" "$D/env" && grep -q "^SCARCE_EXIT=4\$" "$D/env" && grep -q "^SCARCE_LOG=.*\.log\$" "$D/env" && grep -q "^SCARCE_STARTED_EPOCH=[0-9]" "$D/env" && grep -q "^SCARCE_ENDED_EPOCH=[0-9]" "$D/env"'
+cat > "$D/result.sh" << 'EOF'
+for i in 1 2 3 4 5 6 7; do printf 'cp-3\tpass\t\t\t\n'; done
+printf 'cp-3\tfail\tdoor\t\tlast one\n'
+EOF
+sr run --target cp-3 --kind verification -- true
+check "a long launch still fits 12 lines and shows the failure" '[ "$(wc -l < "$D/out")" -le 12 ] && out_has "trial cp-3  fail  at=door" && out_has "trials=8 (7 pass, 1 fail, 0 aborted)" && out_has "more trials in the ledger"'
+
+echo "scarce-run: status"
+new status "SCARCE_RATE_WINDOW=4"
+passes cp-1 3
+fails cp-2 walk 3
+sr status
+check "status: an accepted target and a stopped one" 'out_has "^cp-1  *open  *0/3  *0/1  *100% (3/3)  *yes  *no " && out_has "^cp-2  *stopped  *3/3 at walk  *0/1  *0% (0/3)  *no  *no  *replan"'
+fails cp-1 walk
+fails cp-1 door
+passes cp-1
+fails cp-1 walk
+sr status --target cp-1
+check "status: reopened when the rate over the last window is under the floor" 'out_has "^cp-1  *open  *1/3 at walk  *0/1  *25% (1/4)  *yes  *yes " && ! out_has "^cp-2"'
+sr status --target cp-9
+check "status of an unknown target: open, nothing on record" '[ "$RC" -eq 0 ] && out_has "^cp-9  *open  *0/3 "'
+
+echo "scarce-run: watching"
+new timeout "SCARCE_RUN_TIMEOUT=1"
+sr run --target cp-1 --kind verification -- sleep 20
+check "time limit: fail at step timeout, exit 10" '[ "$RC" -eq 10 ] && [ "$(field trial 8)" = timeout ] && [ "$(field close 15)" = "exit=124" ]'
+new signal
+(cd "$D/repo" && exec env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target cp-1 --kind verification -- sleep 30) > "$D/out" 2>&1 &
+pid=$!
+i=0
+until [ -f "$LEDGER" ] && [ "$(events open)" -eq 1 ]; do
+  i=$((i + 1)); [ "$i" -le 10 ] || break
+  sleep 1
+done
+sleep 1
+kill -TERM "$pid"
+RC=0
+wait "$pid" || RC=$?
+check "TERM: the launch is closed with an aborted trial, exit 1" '[ "$RC" -eq 1 ] && [ "$(field trial 7)" = aborted ] && [ "$(field close 15)" = "exit=143" ] && out_has "^scarce-run "'
+new together
+for i in 1 2 3 4 5 6; do
+  (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource "dev-$i" -- true > "$D/out.$i" 2>&1) &
+done
+wait
+check "six launches at once: one header, 18 whole lines" '[ "$(grep -c "^time$(printf "\t")" "$LEDGER")" -eq 1 ] && [ "$(events open)" -eq 6 ] && [ "$(events trial)" -eq 6 ] && [ "$(events close)" -eq 6 ] && fields_ok'
+for i in 1 2; do
+  (
+    rc=0
+    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sleep 2) > "$D/same.$i" 2>&1 || rc=$?
+    echo "$rc" > "$D/same.rc.$i"
+  ) &
+done
+wait
+check "two launches at once on one resource: one runs, one is refused" '[ "$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")" = "0 3 " ]'
+
+echo "scarce-run: where the ledger and the config are"
+D="$T/default"
+mkdir -p "$D"
+git init -q "$D/proj"
+git -C "$D/proj" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m init
+git -C "$D/proj" worktree add -q "$D/side" > /dev/null 2>&1
+(cd "$D/side" && env HOME="$T/home" XDG_STATE_HOME="$D/xdg" SCARCE_RUN_CONF= "$SH" "$SR" run --target cp-1 --kind verification -- true) > "$D/out" 2>&1
+LEDGER="$D/xdg/agent-harness/proj/scarce-runs.tsv"
+check "default ledger: the state dir, named for the main worktree" '[ -s "$LEDGER" ] && [ -d "$D/xdg/agent-harness/proj/logs" ]'
+check "cwd is the worktree the launch came from" 'case "$(field open 10)" in */default/side) true ;; *) false ;; esac'
+mkdir -p "$D/proj/dev"
+echo "SCARCE_LEDGER='$D/from-main.tsv'" > "$D/proj/dev/scarce-run.conf"
+(cd "$D/side" && env HOME="$T/home" XDG_STATE_HOME="$D/xdg" SCARCE_RUN_CONF= "$SH" "$SR" run --target cp-1 --kind verification -- true) > "$D/out" 2>&1
+check "a worktree without the config uses the main worktree's" '[ -s "$D/from-main.tsv" ]'
+new example
+RUN_ENV="SCARCE_RUN_CONF=$T/no-such.conf"
+sr status
+check "SCARCE_RUN_CONF naming no file: exit 4" '[ "$RC" -eq 4 ]'
+CONF="$SCRIPT_DIR/../dev/scarce-run.conf.example"
+LEDGER="$T/xdg/agent-harness/repo/scarce-runs.tsv"
+sr run --target cp-1 --kind verification -- true
+check "the example config loads, and leaves the ledger at its default" '[ "$RC" -eq 0 ] && [ "$(events trial)" -eq 1 ]'
+
+echo "scarce-run-hook:"
+H="$T/hook"
+mkdir -p "$H/bare" "$H/nopat/dev" "$H/broken/dev"
+git init -q "$H/proj"
+mkdir -p "$H/proj/dev" "$H/proj/src"
+cat > "$H/proj/dev/scarce-run.conf" << 'EOF'
+SCARCE_RAW_PATTERNS='
+  ^(\./)?bench-run( |$)
+  ^make +device-test( |$)
+'
+EOF
+echo "SCARCE_STREAK_LIMIT=3" > "$H/nopat/dev/scarce-run.conf"
+printf 'SCARCE_RAW_PATTERNS="never closed\nif then fi (\n' > "$H/broken/dev/scarce-run.conf"
+
+hook_json() { # cwd, command [, tool name]
+  python3 -c 'import json, sys
+print(json.dumps({"session_id": "s", "hook_event_name": "PreToolUse", "cwd": sys.argv[1],
+    "tool_name": sys.argv[3] if len(sys.argv) > 3 else "Bash", "tool_input": {"command": sys.argv[2]}}))' "$@"
+}
+hook() { # cwd, command [, tool name]; sets RC, stdout in $H/out, stderr in $H/err
+  hook_json "$@" > "$H/in"
+  hook_raw
+}
+hook_raw() { # the hook on $H/in
+  RC=0
+  # shellcheck disable=SC2086
+  env HOME="$T/home" SCARCE_RUN_CONF= ${RUN_ENV:-} "$SH" "$HOOK" < "$H/in" > "$H/out" 2> "$H/err" || RC=$?
+  RUN_ENV=
+}
+quiet() { [ "$RC" -eq 0 ] && [ ! -s "$H/out" ] && [ ! -s "$H/err" ]; }
+
+hook "$H/proj" "bench-run cp-1 --trials 3"
+check "the raw command is refused: exit 2, reason on stderr only" '[ "$RC" -eq 2 ] && [ ! -s "$H/out" ] && grep -q "bench-run cp-1 --trials 3" "$H/err"'
+check "the reason names the gate command and the rule" 'grep -q "sh dev/lib/scarce-run.sh run --target" "$H/err" && grep -q "\.agents/rules/scarce-runs\.md" "$H/err"'
+hook "$H/proj/src" "bench-run cp-1"
+check "the config is found from a subfolder" '[ "$RC" -eq 2 ]'
+hook "$H/proj" "cd src && DEBUG=1 ./bench-run cp-1 2>&1 | tail -n 5"
+check "a raw command in a later segment, behind an assignment: refused" '[ "$RC" -eq 2 ]'
+hook "$H/proj" "for i in 1 2 3; do make device-test; done"
+check "inside a loop, by the second pattern: refused" '[ "$RC" -eq 2 ]'
+hook "$H/proj" "$(printf 'cd src\nnohup bench-run cp-1 &')"
+check "on a later line, behind nohup: refused" '[ "$RC" -eq 2 ]'
+hook "$H/proj" 'sh dev/lib/scarce-run.sh run --target cp-1 --kind probe --question "does it pass; bench-run was flaky (twice)" --prediction p --change c -- bench-run cp-1'
+check "the wrapped command is allowed, whatever its question says" 'quiet'
+hook "$H/proj" "$(printf 'sh "$CLAUDE_PROJECT_DIR/dev/lib/scarce-run.sh" run --target cp-1 --kind baseline \\\n  -- bench-run cp-1')"
+check "the wrapped command on two lines is allowed" 'quiet'
+hook "$H/proj" "sh dev/lib/scarce-run.sh status; bench-run cp-1"
+check "a raw command after a gate command is still refused" '[ "$RC" -eq 2 ]'
+hook "$H/proj" "SCARCE_RUN_HUMAN=1 bench-run cp-1"
+check "the human's override is allowed" 'quiet'
+hook "$H/proj" "grep -rn 'bench-run' docs && git commit -m 'bench-run: fix a flag'"
+check "naming the command is not running it" 'quiet'
+hook "$H/proj" "ls -la && make test"
+check "other commands are allowed" 'quiet'
+hook "$H/proj" "bench-run cp-1" Write
+check "another tool is not looked at" 'quiet'
+hook "$H/bare" "bench-run cp-1"
+check "no config: allowed" 'quiet'
+hook "$H/nopat" "bench-run cp-1"
+check "a config with no patterns: allowed" 'quiet'
+hook "$H/broken" "bench-run cp-1"
+check "a config that does not load: allowed" '[ "$RC" -eq 0 ]'
+RUN_ENV="SCARCE_RUN_CONF=$H/proj/dev/scarce-run.conf"
+hook "$H/bare" "bench-run cp-1"
+check "SCARCE_RUN_CONF names the config" '[ "$RC" -eq 2 ]'
+RUN_ENV="SCARCE_RUN_CONF=$SCRIPT_DIR/../dev/scarce-run.conf.example"
+hook "$H/bare" "tools/bench-run cp-1"
+check "the example config refuses nothing until a pattern is uncommented" 'quiet'
+printf 'this is not JSON' > "$H/in"
+hook_raw
+check "input that is not JSON: fails open" 'quiet'
+: > "$H/in"
+hook_raw
+check "empty input: fails open" 'quiet'
+printf '{"cwd": 5, "tool_input": "bench-run"}' > "$H/in"
+hook_raw
+check "JSON of another shape: fails open" 'quiet'
+RC=0
+"$SH" "$HOOK" --help > "$H/out" 2>&1 < /dev/null || RC=$?
+check "--help" '[ "$RC" -eq 0 ] && grep -q "PreToolUse" "$H/out"'
+
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
