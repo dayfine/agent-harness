@@ -1,0 +1,398 @@
+#!/bin/sh
+# Tests for dev/lib/status-board.sh. Offline: made-up transcripts, a made-up session registry
+# and ledger, and a fake gh that records its arguments. HOME and the XDG folders point into a
+# temp dir, and the clock is fixed, so ages are exact.
+# Run with: sh bin/test-status-board.sh
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+B="$SCRIPT_DIR/../dev/lib/status-board.sh"
+N="$SCRIPT_DIR/../dev/lib/notify.sh"
+PASS=0
+FAIL=0
+
+for tool in python3 git; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "status-board: SKIP, $tool not installed"; exit 0; }
+done
+
+T="$(mktemp -d)"
+WATCH_PID=""
+trap '[ -z "$WATCH_PID" ] || kill -KILL "$WATCH_PID" 2>/dev/null; rm -rf "$T"' EXIT
+
+ok() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
+bad() { echo "  FAIL: $1 -- $2"; FAIL=$((FAIL + 1)); }
+has() { if printf '%s\n' "$2" | grep -q -F -- "$3"; then ok "$1"; else bad "$1" "expected '$3' in: $2"; fi; }
+hasnt() { if printf '%s\n' "$2" | grep -q -F -- "$3"; then bad "$1" "unexpected '$3' in: $2"; else ok "$1"; fi; }
+is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"; fi; }
+
+unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
+  BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF STATUS_BOARD_NOW \
+  NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
+  SCARCE_RUN_CONF SCARCE_LEDGER GH HANDOFF_TZ NO_COLOR CLAUDE_CONFIG_DIR FAKE_GH_FAIL
+mkdir -p "$T/home" "$T/config" "$T/state/agent-harness/beta" "$T/bin" "$T/fake" "$T/sessions"
+export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
+export NOTIFY_DESKTOP=0
+
+NOW=$(python3 -c 'import calendar; print(calendar.timegm((2026, 1, 12, 12, 0, 0)))')
+# iso <seconds before NOW> -> that moment as 2026-01-12T11:59:00Z
+iso() { python3 -c 'import sys, time
+print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(sys.argv[1]) - int(sys.argv[2]))))' "$NOW" "$1"; }
+# written <seconds before NOW> <file>: set the file's last write time
+written() { python3 -c 'import os, sys
+t = int(sys.argv[1]) - int(sys.argv[2]); os.utime(sys.argv[3], (t, t))' "$NOW" "$1" "$2"; }
+
+# run [VAR=value ...] command...: sets OUT, ERR, RC
+run() {
+  RC=0
+  OUT=$(env "$@" 2>"$T/err") || RC=$?
+  ERR=$(cat "$T/err")
+}
+board() { run STATUS_BOARD_NOW="$NOW" GH="$T/bin/gh" sh "$B" --config "$T/board.conf" "$@"; }
+# line <text>: the first output line with that text; row <text>: its line number (0 if none)
+line() { printf '%s\n' "$OUT" | grep -F -- "$1" | head -1; }
+row() { printf '%s\n' "$OUT" | grep -n -F -- "$1" | head -1 | cut -d: -f1 | grep . || echo 0; }
+calls() { if [ -f "$FAKE/gh.calls" ]; then wc -l < "$FAKE/gh.calls" | tr -d ' '; else echo 0; fi; }
+
+# ---- fixtures: two projects ----
+G="git -c user.name=test -c user.email=test@example.invalid"
+mkdir -p "$T/alpha/dev/notes" "$T/alpha/dev/lib" "$T/beta"
+git init -q "$T/alpha"
+git -C "$T/alpha" checkout -q -b feature/login
+$G -C "$T/alpha" commit -q --allow-empty -m init
+git -C "$T/alpha" remote add origin git@github.com:example-org/alpha.git
+git -C "$T/alpha" worktree add -q "$T/alpha-side" -b side
+printf 'newer\n' > "$T/alpha/dev/notes/next-session-priorities-2026-01-10.md"
+written 600 "$T/alpha/dev/notes/next-session-priorities-2026-01-10.md"
+printf 'older by name, written later\n' > "$T/alpha/dev/notes/next-session-priorities-2026-01-08.md"
+
+cat > "$T/board.conf" <<EOF
+BOARD_PROJECTS="
+$T/alpha
+$T/beta
+$T/gone
+"
+BOARD_TRANSCRIPTS_DIR="$T/tr"
+BOARD_SESSIONS_DIR="$T/sessions"
+BOARD_CONTEXT_BUDGET=150000
+EOF
+
+# ---- fixtures: transcripts and the session registry ----
+# transcript <file> <cwd> <branch> <context tokens> [more JSON lines...]; a line given as
+# FILLER becomes one 300 KB line (too long to pass as an argument on Linux).
+transcript() {
+  mkdir -p "$(dirname "$1")"
+  python3 - "$@" <<'EOF'
+import json, sys
+out, cwd, branch, context = sys.argv[1:5]
+usage = {"input_tokens": 1000, "cache_read_input_tokens": int(context) - 3000,
+         "cache_creation_input_tokens": 2000, "output_tokens": 50}
+with open(out, "w") as f:
+    f.write(json.dumps({"type": "user", "cwd": cwd, "gitBranch": branch,
+                        "message": {"role": "user", "content": "a made-up prompt"}}) + "\n")
+    f.write(json.dumps({"type": "assistant", "cwd": cwd, "gitBranch": branch,
+                        "message": {"role": "assistant", "usage": usage}}) + "\n")
+    for more in sys.argv[5:]:
+        if more == "FILLER":
+            more = json.dumps({"type": "user", "message": {"content": "x" * 300000}})
+        f.write(more + "\n")
+EOF
+}
+
+transcript "$T/tr/-p-alpha/alpha001-aaaa.jsonl" "$T/alpha" feature/login 171000 \
+  '{"type": "ai-title", "aiTitle": "Title the registry name beats"}' \
+  '{"type": "pr-link", "prRepository": "example-org/alpha", "prNumber": 7}' \
+  '{"type": "system", "subtype": "turn_duration", "pendingBackgroundAgentCount": 2}' \
+  "{\"type\": \"system\", \"subtype\": \"away_summary\", \"timestamp\": \"$(iso 300)\", \"content\": \"Made-up recap: the form validates, two tests are left.\"}"
+written 12 "$T/tr/-p-alpha/alpha001-aaaa.jsonl"
+transcript "$T/tr/-p-alpha/alpha001-aaaa/subagents/agent-a1.jsonl" "$T/alpha" feature/login 42000
+printf '{"agentType": "Explore", "description": "find the validators"}\n' > "$T/tr/-p-alpha/alpha001-aaaa/subagents/agent-a1.meta.json"
+written 3 "$T/tr/-p-alpha/alpha001-aaaa/subagents/agent-a1.jsonl"
+
+transcript "$T/tr/-p-beta/beta0001-bbbb.jsonl" "$T/beta" "" 42000 '{"type": "ai-title", "aiTitle": "Beta cleanup"}'
+written 240 "$T/tr/-p-beta/beta0001-bbbb.jsonl"
+transcript "$T/tr/-p-beta/old00001-cccc.jsonl" "$T/beta" "" 50000 '{"type": "ai-title", "aiTitle": "Old made-up session"}'
+written 7200 "$T/tr/-p-beta/old00001-cccc.jsonl"
+transcript "$T/tr/-p-beta/stale001-dddd.jsonl" "$T/beta" "" 60000
+written 7200 "$T/tr/-p-beta/stale001-dddd.jsonl"
+transcript "$T/tr/-p-beta/dead0001-eeee.jsonl" "$T/beta" "" 70000 '{"type": "ai-title", "aiTitle": "Dead made-up session"}'
+written 7200 "$T/tr/-p-beta/dead0001-eeee.jsonl"
+# Only the tail is read: a 999k line lies more than 256 KB before the end of both files.
+transcript "$T/tr/-p-beta/big00001-ffff.jsonl" "$T/beta" "" 999000 FILLER
+written 30 "$T/tr/-p-beta/big00001-ffff.jsonl"
+transcript "$T/tr/-p-beta/big00002-ffff.jsonl" "$T/beta" "" 999000 FILLER \
+  '{"type": "assistant", "cwd": "/made/up/gamma", "message": {"usage": {"input_tokens": 64000}}}'
+written 30 "$T/tr/-p-beta/big00002-ffff.jsonl"
+
+sh -c 'exit 0' &
+DEAD_PID=$!
+wait "$DEAD_PID" || true
+cat > "$T/sessions/$$.json" <<EOF
+{"pid": $$, "sessionId": "alpha001-aaaa", "cwd": "$T/alpha", "name": "login form", "kind": "interactive",
+ "status": "busy", "statusUpdatedAt": $(( (NOW - 180) * 1000 )), "startedAt": $(( (NOW - 9000) * 1000 ))}
+EOF
+cat > "$T/sessions/second.json" <<EOF
+{"pid": $$, "sessionId": "stale001-dddd", "cwd": "$T/beta", "kind": "bg", "status": "busy",
+ "statusUpdatedAt": $(( (NOW - 8000) * 1000 ))}
+EOF
+cat > "$T/sessions/$DEAD_PID.json" <<EOF
+{"pid": $DEAD_PID, "sessionId": "dead0001-eeee", "cwd": "$T/beta", "name": "Dead made-up session", "status": "busy"}
+EOF
+printf 'not json\n' > "$T/sessions/broken.json"
+
+# ---- fixtures: ledgers, the scarce-run script, PRs ----
+HEADER=$(printf 'time\tevent\tid\tresource\ttarget\tkind\tresult\tat\tmeasure\tcwd\tsession\tquestion\tprediction\tchange\tnote')
+# ledger_row <file> <seconds before NOW> <event> <id> <resource> <target> <kind> <note>, as
+# dev/lib/scarce-run.sh writes them: one open line per target, park and unpark with no id.
+ledger_row() { printf '%s\t%s\t%s\t%s\t%s\t%s\t\t\t\t\t\t\t\t\t%s\n' "$(iso "$2")" "$3" "$4" "$5" "$6" "$7" "$8" >> "$1"; }
+printf 'SCARCE_LEDGER="%s"\n' "$T/ledger-alpha.tsv" > "$T/alpha/dev/scarce-run.conf"
+printf '%s\n' "$HEADER" > "$T/ledger-alpha.tsv"
+ledger_row "$T/ledger-alpha.tsv" 11520 park "" "" target-b "" "second streak stop"
+ledger_row "$T/ledger-alpha.tsv" 900 open L0 bench target-c baseline ""
+ledger_row "$T/ledger-alpha.tsv" 800 close L0 bench target-c baseline ""
+ledger_row "$T/ledger-alpha.tsv" 720 open L1 bench target-a probe ""
+ledger_row "$T/ledger-alpha.tsv" 720 open L1 bench target-d probe ""
+# beta has no config: its ledger is at the default path
+printf '%s\n' "$HEADER" > "$T/state/agent-harness/beta/scarce-runs.tsv"
+ledger_row "$T/state/agent-harness/beta/scarce-runs.tsv" 90000 park "" "" target-z "" ""
+# shellcheck disable=SC2016  # the two fake scripts below are written out as they are
+printf '#!/bin/sh\n[ "$1" = status ] && echo "target target-a: open (made up: 2 pass, 1 fail)"\n' > "$T/alpha/dev/lib/scarce-run.sh"
+
+cat > "$T/bin/gh" <<'EOF'
+#!/bin/sh
+# Fake gh: records the call, then prints the PR list of the repo, or fails when told to.
+echo call >> "$FAKE/gh.calls"
+printf '%s\n' "$*" >> "$FAKE/gh.args"
+if [ "${FAKE_GH_FAIL:-}" = 1 ]; then echo "HTTP 502: Bad Gateway (made up)" >&2; exit 1; fi
+repo=""
+while [ $# -gt 0 ]; do [ "$1" = --repo ] && repo=$2; shift; done
+cat "$FAKE/prs-$(printf '%s' "$repo" | tr / _).json"
+EOF
+chmod +x "$T/bin/gh"
+LONG_TITLE=$(awk 'BEGIN { while (i++ < 30) printf "a long title " }')
+cat > "$FAKE/prs-example-org_alpha.json" <<EOF
+[{"number": 7, "title": "Login form: validate the email field", "isDraft": false, "updatedAt": "$(iso 2460)",
+  "headRefName": "feature/login", "reviewDecision": "APPROVED",
+  "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"__typename": "StatusContext", "state": "SUCCESS"}]},
+ {"number": 8, "title": "$LONG_TITLE", "isDraft": true, "updatedAt": "$(iso 90000)", "reviewDecision": "",
+  "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}, {"status": "COMPLETED", "conclusion": "FAILURE"}]},
+ {"number": 9, "title": "Rate limit the API", "isDraft": false, "updatedAt": "$(iso 30)", "reviewDecision": "",
+  "statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": ""}]},
+ {"number": 10, "title": "Notes only", "isDraft": true, "updatedAt": "$(iso 30)", "statusCheckRollup": []}]
+EOF
+
+run NOTIFY_NOW=$((NOW - 2700)) sh "$N" send --kind needs-you --project beta --key ask1 "pick a split point for target-z"
+
+echo "status-board: needs you"
+board
+is "exit 0" "$RC" 0
+is "nothing on stderr" "$ERR" ""
+has "counts every source" "$OUT" "NEEDS YOU (4)"
+has "a parked target is listed with its age" "$(line 'target-b')" "3h12m  parked alpha"
+has "and its note" "$(line 'target-b')" "target-b: second streak stop"
+has "a ledger at the default path is read" "$(line 'target-z')" "1d01h  parked beta"
+has "an open attention item is listed with its key" "$(line 'pick a split point')" "[ask1]"
+has "and its age" "$(line 'pick a split point')" "45m  ask    beta"
+has "a ready PR with green checks is listed" "$(line 'ready, checks green')" "41m  pr     alpha"
+hasnt "a ready PR still running is not" "$OUT" "#9 ready, checks green"
+if [ "$(row 'parked beta')" -lt "$(row 'parked alpha')" ] && [ "$(row 'parked alpha')" -lt "$(row 'pick a split point')" ] \
+  && [ "$(row 'pick a split point')" -lt "$(row 'ready, checks green')" ]; then ok "oldest first"; else bad "order" "$OUT"; fi
+
+echo "status-board: running"
+has "an open launch is listed" "$(line 'target-a')" "12m  alpha"
+has "with its resource and every target" "$(line 'target-a')" "bench            target-a target-d "
+has "and its kind" "$(line 'target-a')" " probe"
+hasnt "a closed launch is not" "$OUT" "target-c"
+has "session counts" "$OUT" "sessions: 5 main (alive or written in the last 15 min), 1 sub, 1 OVER 150k, 1 STALE"
+has "a session over budget is marked" "$(line 'login form')" "171k OVER"
+has "with the time since its last write" "$(line 'login form')" "12s  busy 3m"
+hasnt "the registry name beats the transcript title" "$OUT" "Title the registry name beats"
+has "project, branch, PR and pending agents" "$OUT" "alpha  feature/login  main  PR#7  agents:2"
+has "the recap is shown with its age" "$OUT" "recap 5m ago: Made-up recap: the form validates"
+has "a subagent shows its type and description" "$(line 'find the validators')" "- sub Explore: find the validators"
+has "and its context and age" "$(line 'find the validators')" "42k          3s"
+if [ "$(row 'login form')" -lt "$(row 'find the validators')" ] && [ "$(row 'find the validators')" -lt "$(row 'Beta cleanup')" ]; then
+  ok "subagents sit under their main session"; else bad "grouping" "$OUT"; fi
+has "a session with no registry entry takes the transcript title" "$(line 'Beta cleanup')" "42k          4m  -"
+hasnt "under budget is not marked" "$(line 'Beta cleanup')" "OVER"
+hasnt "a session outside the window is not listed" "$OUT" "Old made-up session"
+has "a live session is listed however old its transcript" "$(line 'stale001')" "60k       2h00m  busy STALE"
+has "a background session is marked" "$OUT" "beta  -  main(bg)"
+hasnt "a registry entry whose process is gone is not listed" "$OUT" "Dead made-up session"
+hasnt "only the tail of a transcript is read" "$OUT" "999k"
+has "what is not in the tail is a question mark" "$(line 'big00001')" "    ?         "
+has "the latest usage line wins" "$(line 'big00002')" "64k"
+
+echo "status-board: projects, PRs, scarce targets"
+has "branch, newest handoff by name, worktrees" "$(line 'handoff 2026-01-10')" "feature/login"
+has "handoff age in days" "$(line 'handoff 2026-01-10')" "(2d)"
+has "linked worktrees" "$(line 'handoff 2026-01-10')" "worktrees 1"
+has "a project that is no repo" "$(line 'handoff none')" "not a git repo"
+has "a missing project is one skipped line" "$(line 'gone')" "skipped (no such directory)"
+has "PR line: ready, green, age, review, title" "$(line '#7   ')" "#7     ready ci:ok      41m  [approved] Login form: validate the email field"
+has "draft with a failed check" "$(line '#8 ')" "#8     draft ci:fail"
+has "checks still running" "$(line '#9 ')" "#9     ready ci:run"
+has "no checks" "$(line '#10 ')" "#10    draft ci:none"
+has "a project with no remote is one skipped line" "$OUT" "beta: skipped (no origin remote)"
+has "gh is asked for the author's open PRs" "$(cat "$FAKE/gh.args")" \
+  "pr list --repo example-org/alpha --author @me --state open --json number,title,isDraft,statusCheckRollup,updatedAt,headRefName,reviewDecision --limit 50"
+has "scarce-run status is shown under its project" "$OUT" "    target target-a: open (made up: 2 pass, 1 fail)"
+is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | awk 'length($0) > 100' | wc -l | tr -d ' ')" 0
+has "a long title is cut, not wrapped" "$(line '#8 ')x" "a long title ..x"
+is "no colour when the output is not a terminal" "$(printf '%s\n' "$OUT" | grep -c "$(printf '\033')" || true)" 0
+
+echo "status-board: gh"
+is "one gh call for one repo" "$(calls)" 1
+board
+is "the answer is cached between runs" "$(calls)" 1
+run STATUS_BOARD_NOW="$NOW" GH="$T/bin/gh" BOARD_GH_CACHE_SEC=0 BOARD_PR_AUTHOR=someone sh "$B" --config "$T/board.conf"
+is "no cache with BOARD_GH_CACHE_SEC=0" "$(calls)" 2
+has "BOARD_PR_AUTHOR is passed on" "$(tail -1 "$FAKE/gh.args")" "--author someone"
+run STATUS_BOARD_NOW="$NOW" GH="$T/bin/gh" BOARD_GH_CACHE_SEC=0 FAKE_GH_FAIL=1 sh "$B" --config "$T/board.conf"
+is "a failing gh is not a failure" "$RC" 0
+has "it is one skipped line with the reason" "$OUT" "alpha: skipped (gh error: HTTP 502"
+has "and the rest is drawn" "$OUT" "NEEDS YOU (3)"
+run STATUS_BOARD_NOW="$NOW" GH=no-such-gh sh "$B" --config "$T/board.conf"
+is "a missing gh is not a failure" "$RC" 0
+has "it is one skipped line" "$OUT" "PRS: skipped (gh not found)"
+has "and NEEDS YOU says what was not checked" "$OUT" "ready PRs not checked: gh not found"
+before=$(calls)
+board --no-gh
+has "--no-gh skips the section" "$OUT" "PRS: skipped (--no-gh)"
+is "and calls nothing" "$(calls)" "$before"
+
+echo "status-board: things clear"
+run STATUS_BOARD_NOW="$NOW" BOARD_PROJECTS="$T/alpha-side" sh "$B" --config "$T/board.conf" --no-gh
+has "a linked worktree reads the main worktree's config and ledger" "$(line 'target-b')" "parked alpha-side"
+ledger_row "$T/ledger-alpha.tsv" 60 unpark "" "" target-b "" "split in two"
+ledger_row "$T/ledger-alpha.tsv" 30 close L1 "" "" "" "exit=0"
+run NOTIFY_NOW=$((NOW - 20)) sh "$N" resolve --key ask1
+board --no-gh
+hasnt "an unparked target is gone" "$OUT" "target-b"
+hasnt "a closed launch is gone" "$OUT" "probe"
+has "no launch is left" "$OUT" "launches: none open"
+hasnt "a resolved item is gone" "$OUT" "pick a split point"
+has "what is left" "$OUT" "NEEDS YOU (1)"
+
+echo "status-board: config"
+run STATUS_BOARD_NOW="$NOW" BOARD_CONTEXT_BUDGET=500000 sh "$B" --config="$T/board.conf" --no-gh
+hasnt "the environment wins over the config file" "$OUT" "OVER"
+run STATUS_BOARD_NOW="$NOW" STATUS_BOARD_CONF="$T/board.conf" sh "$B" --no-gh
+has "STATUS_BOARD_CONF names the config" "$OUT" "3 project(s)"
+run STATUS_BOARD_NOW="$NOW" XDG_STATE_HOME="$T/empty-state" sh "$B" --no-gh
+is "no config: exit 0" "$RC" 0
+has "no config: only the repo the script lives in" "$OUT" "1 project(s)"
+has "named by its directory" "$(line 'worktrees')" "$(basename "$(cd "$SCRIPT_DIR/.." && pwd)" | cut -c1-20)"
+has "no transcripts and no registry: one skipped line" "$OUT" "sessions: skipped"
+has "no ledger: one skipped line" "$OUT" "launches: skipped"
+has "no attention file is said" "$OUT" "no attention file yet"
+has "no scarce-run script: one skipped line" "$OUT" "SCARCE TARGETS: skipped"
+
+echo "status-board: usage"
+board --bogus; is "unknown option" "$RC" 4
+board --watch 0; is "--watch 0" "$RC" 4
+board --watch soon; is "--watch needs a number" "$RC" 4
+board --watch 5 --digest; is "--watch with --digest" "$RC" 4
+run sh "$B" --config "$T/no-such.conf"; is "a named config that does not exist" "$RC" 4
+run BOARD_CONTEXT_BUDGET=lots sh "$B" --config "$T/board.conf" --no-gh; is "a setting that is not a number" "$RC" 4
+board --help; is "--help exits 0" "$RC" 0
+has "and prints the usage" "$OUT" "--watch SECONDS"
+
+echo "status-board: digest"
+i=0
+while [ "$i" -lt 40 ]; do
+  i=$((i + 1))
+  env NOTIFY_NOW=$((NOW - 100 - i)) sh "$N" send --kind needs-you --project beta --key "many$i" \
+    "made-up need number $i, written long enough that forty of them cannot fit in one digest" >/dev/null 2>&1
+done
+board --digest
+is "digest exits 0" "$RC" 0
+has "digest counts the needs" "$OUT" "NEEDS YOU (42)"
+has "digest lists them" "$OUT" "parked beta: target-z"
+has "digest says what it left out" "$OUT" "more on the board"
+has "digest: running" "$OUT" "RUNNING: 0 open launch(es), 5 session(s), 1 subagent(s), 1 over budget, 1 stale"
+has "digest: projects" "$OUT" "PROJECTS: 2, oldest handoff 2d (alpha)"
+has "digest: PRs" "$OUT" "PRS: 4 open, 2 ready, 1 failing"
+has "digest: scarce targets" "$OUT" "SCARCE TARGETS: 1 parked in 2 ledger(s)"
+chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
+if [ "$chars" -le 1500 ] && [ "$chars" -gt 1000 ]; then ok "digest is at most 1,500 characters ($chars)"; else bad "digest length" "$chars"; fi
+hasnt "digest has no session names" "$OUT" "login form"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncat > /dev/null\nfor a in "$@"; do case $a in @*) cp "${a#@}" "$FAKE/posted.json" ;; esac; done\nprintf 204\n' > "$T/bin/curl"
+chmod +x "$T/bin/curl"
+env STATUS_BOARD_NOW="$NOW" GH="$T/bin/gh" sh "$B" --config "$T/board.conf" --digest \
+  | env NOTIFY_NOW="$NOW" NOTIFY_CURL="$T/bin/curl" NOTIFY_DISCORD_WEBHOOK_URL=https://hooks.invalid/w/made-up \
+    sh "$N" send --kind info --project boards --key board-digest - >/dev/null 2>&1
+has "the digest posts through notify.sh, lines kept" \
+  "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["content"])' "$FAKE/posted.json" | sed -n 2p)" "NEEDS YOU (42)"
+
+echo "status-board: watch"
+env STATUS_BOARD_NOW="$NOW" sh "$B" --config "$T/board.conf" --no-gh --watch 1 > "$T/watch.out" 2>&1 &
+WATCH_PID=$!
+i=0
+until [ "$(grep -c "STATUS BOARD" "$T/watch.out" || true)" -ge 2 ] || [ "$i" -ge 20 ]; do sleep 1; i=$((i + 1)); done
+kill -TERM "$WATCH_PID"
+i=0
+while kill -0 "$WATCH_PID" 2>/dev/null && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+if kill -0 "$WATCH_PID" 2>/dev/null; then
+  bad "watch stops on TERM" "still running after 5 s"
+else
+  rc=0
+  wait "$WATCH_PID" || rc=$?
+  WATCH_PID=""
+  is "watch stops on TERM with exit 0" "$rc" 0
+fi
+frames=$(grep -c "STATUS BOARD" "$T/watch.out" || true)
+if [ "$frames" -ge 2 ]; then ok "watch redraws"; else bad "watch frames" "$frames in 20 s"; fi
+has "watch says how to leave" "$(head -1 "$T/watch.out")" "every 1s, Ctrl-C to leave"
+
+echo "status-board: on a terminal"
+# on_terminal <frames> [VAR=value ...] command...: run the command on a pseudo-terminal, send
+# it INT once it has drawn <frames> frames (or after 20 s), and print what came out as counts.
+on_terminal() {
+  python3 - "$@" <<'EOF'
+import os, pty, re, select, signal, sys, time
+frames, cmd = int(sys.argv[1]), ["env"] + sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+out, interrupted, started = b"", False, time.time()
+while True:
+    if not interrupted and (out.count(b"\x1b[H") >= frames or time.time() - started > 20):
+        os.kill(pid, signal.SIGINT)
+        interrupted = True
+    if time.time() - started > 30:
+        os.kill(pid, signal.SIGKILL)
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            break
+        out += chunk
+status = os.waitpid(pid, 0)[1]
+text = out.decode("utf-8", "replace")
+lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).replace("\r", "").split("\n")
+print("exit=%s clear=%d home=%d erase_line=%d erase_below=%d colour=%d widest=%d cut=%d" % (
+    os.WEXITSTATUS(status) if os.WIFEXITED(status) else "signal", text.count("\x1b[2J"), text.count("\x1b[H"),
+    min(1, text.count("\x1b[K")), min(1, text.count("\x1b[J")), min(1, len(re.findall(r"\x1b\[[0-9;]*m", text))),
+    max(len(line) for line in lines), min(1, text.count("more lines: make the window taller"))))
+EOF
+}
+facts=$(on_terminal 2 STATUS_BOARD_NOW="$NOW" COLUMNS=140 LINES=200 sh "$B" --config "$T/board.conf" --no-gh --watch 1)
+has "watch stops on INT with exit 0" "$facts" "exit=0 "
+has "watch clears the screen once" "$facts" " clear=1 "
+if [ "$(printf '%s' "$facts" | sed 's/.* home=\([0-9]*\) .*/\1/')" -ge 2 ]; then ok "each frame starts at the top-left"; else bad "home" "$facts"; fi
+has "each line is erased to its end, and the rest of the screen below" "$facts" " erase_line=1 erase_below=1 "
+has "colour on a terminal" "$facts" " colour=1 "
+has "100 columns at most on a wider terminal" "$facts" " widest=100 "
+facts=$(on_terminal 1 STATUS_BOARD_NOW="$NOW" COLUMNS=80 LINES=12 NO_COLOR=1 sh "$B" --config "$T/board.conf" --no-gh --watch 1)
+has "NO_COLOR turns colour off" "$facts" " colour=0 "
+has "a narrow terminal gets narrower lines" "$facts" " widest=79 "
+has "a short terminal gets a cut frame that says so" "$facts" " cut=1"
+facts=$(on_terminal 1 STATUS_BOARD_NOW="$NOW" COLUMNS=140 LINES=200 sh "$B" --config "$T/board.conf" --no-gh --plain)
+has "--plain turns colour off, and a single frame exits 0" "$facts" "exit=0 clear=0 home=0 erase_line=0 erase_below=0 colour=0 "
+
+echo "status-board: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

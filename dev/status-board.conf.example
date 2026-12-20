@@ -1,0 +1,37 @@
+# harness: template
+# status-board.conf.example -- settings for dev/lib/status-board.sh.
+# Copy it to ~/.config/agent-harness/board.conf (or anywhere, and point STATUS_BOARD_CONF or
+# --config at it) and edit. Keep your copy outside the repo: it lists folders of your machine.
+#
+# It is a shell file that the board sources: keep it to assignments. Every variable is
+# optional, and one that is set in the environment wins over this file.
+
+# The projects on the board: absolute roots, one per line. A linked worktree may be listed
+# as its own project. Default: only the repo the script lives in.
+BOARD_PROJECTS="
+$HOME/src/alpha
+$HOME/src/beta
+"
+
+# A session counts as running for this many minutes after its transcript was last written.
+#BOARD_SESSION_WINDOW_MIN=15
+
+# Context tokens above which a session is marked OVER (the stage-agent budget).
+#BOARD_CONTEXT_BUDGET=150000
+
+# Where the agent keeps session transcripts and its registry of live sessions.
+#BOARD_TRANSCRIPTS_DIR="$HOME/.claude/projects"
+#BOARD_SESSIONS_DIR="$HOME/.claude/sessions"
+
+# The attention file that dev/lib/notify.sh writes. Default: NOTIFY_ATTENTION_FILE, else
+# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/attention.tsv
+#BOARD_ATTENTION_FILE="$HOME/.local/state/agent-harness/attention.tsv"
+
+# Whose open PRs to list (a GitHub login, or @me), and for how many seconds an answer from
+# gh is reused, so that --watch 30 is not a GitHub call every 30 seconds.
+#BOARD_PR_AUTHOR=@me
+#BOARD_GH_CACHE_SEC=120
+
+# Handoff docs, relative to each project root; the newest is the one with the latest
+# YYYY-MM-DD in its file name (the rule of dev/lib/session-brief.sh).
+#BOARD_HANDOFF_GLOB="dev/notes/next-session-priorities-*.md"
