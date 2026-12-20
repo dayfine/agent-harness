@@ -6,6 +6,7 @@
 #   sh dev/lib/token-meter.sh [--days N | --since DATE [--until DATE]]
 #                             [--project PATH | --all-projects] [--prs]
 #                             [--ledger FILE] [--budget N] [--out FILE]
+#                             [--prices FILE] [--quota-log FILE]
 #
 # Window    --days N (default 7) up to now, or --since/--until. DATE is
 #           YYYY-MM-DD (00:00 UTC) or YYYY-MM-DDTHH:MM:SSZ; a call is in the
@@ -29,6 +30,28 @@
 #           session. Pass a ledger that holds this project's runs.
 # --budget  Context budget per call (default 150000) for "Sessions over budget".
 # --out     Write the report to FILE instead of stdout.
+# --prices  A price table to use instead of the built-in one (DEFAULT_PRICES
+#           below, with the date it was read). Tab-separated, USD per million
+#           tokens: model, input, output, cache_read, cache_write_5m,
+#           cache_write_1h and, optionally, prompt_over. A header row (it
+#           starts with `model`) and `#` lines are skipped. input is required. An empty output or
+#           cache_read leaves the calls that have such tokens unpriced; an
+#           empty cache write is input x 1.25 (5-minute) or x 2 (1-hour).
+#           A row with prompt_over N holds for calls whose prompt (input
+#           side) is over N tokens. A transcript's model id is matched by
+#           prefix, so a date suffix is fine (`<model>-20260101`), but
+#           `<model>-2` is another model. A model the table lacks gets no
+#           cost and is listed as unpriced, never guessed.
+# --quota-log  A log of the plan's usage percentages; default
+#           ${XDG_STATE_HOME:-~/.local/state}/agent-harness/quota-log.tsv
+#           when that file exists. Tab-separated with a header naming epoch,
+#           five_hour_pct, five_hour_resets, seven_day_pct, seven_day_resets:
+#           about one row a minute while a session is open, percentages
+#           0-100, times in epoch seconds, any field but epoch may be empty.
+#           It adds "Plan quota": the size of a full window implied by the
+#           points gained and the calls of ALL projects in the same spans.
+#           .agents/rules/long-chain-ownership.md shows how a status line
+#           writes it.
 #
 # Reads every *.jsonl under $CLAUDE_PROJECTS_DIR (default ~/.claude/projects);
 # a file last written before the window is skipped unread. A call is a line
@@ -41,7 +64,12 @@
 # documented interface: when a field is missing the report says less (main /
 # subagent), it does not fail.
 #
-# Every number is a token volume, not a cost: a cache read counts in full.
+# Token counts are volumes, not costs: a cache read counts in full. The
+# "API-equivalent at list price" beside them is the same volume at the API's
+# published prices, each kind of token at its own rate (cache writes by TTL
+# when the usage record splits them, else at the 5-minute rate), at standard
+# rates: no fast-mode, data-residency or batch modifier, no server-tool fee.
+# It is not what a subscription costs or what a bill would be.
 #
 # env:  CLAUDE_PROJECTS_DIR; GH (default gh) — the gh executable;
 #       TOKEN_METER_NOW — a fixed "now" (same form as DATE), for tests
@@ -55,13 +83,32 @@ set -eu
 command -v python3 >/dev/null 2>&1 || { echo "token-meter: python3 not found" >&2; exit 2; }
 
 exec python3 - "$@" <<'PY'
-import argparse, bisect, collections, datetime, json, os, subprocess, sys, time
+import argparse, bisect, collections, datetime, json, os, re, subprocess, sys, time
 
 UTC = datetime.timezone.utc
 USAGE = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 BUCKETS = ((50000, "under 50k"), (150000, "50k to 150k"), (300000, "150k to 300k"), (None, "over 300k"))
 LEDGER_COLUMNS = ("time", "event", "id", "target", "result", "cwd", "session")
-TOP_SESSIONS, TOP_BRANCHES, TOP_LAUNCHES = 15, 20, 10
+TOP_SESSIONS, TOP_BRANCHES, TOP_LAUNCHES, TOP_WINDOWS = 15, 20, 10, 12
+
+# USD per million tokens, read 2026-12-20 from
+# https://platform.claude.com/docs/en/about-claude/pricing ("Model pricing").
+# model, input, output, cache read, 5-minute cache write, 1-hour cache write,
+# and for a second row of one model the prompt length over which it holds.
+PRICES_READ = "2026-12-20"
+DEFAULT_PRICES = """\
+claude-fable-5-2\t8\t40\t0.20\t10\t16
+claude-opus-5-5\t4\t20\t0.20\t5\t8
+claude-sonnet-5-5\t2\t10\t0.10\t2.50\t4
+claude-haiku-5-5\t0.10\t0.50\t0.01\t0.125\t0.20
+claude-haiku-5-5\t0.50\t2.50\t0.05\t0.625\t1\t100000
+"""
+WRITE_5M, WRITE_1H = 1.25, 2.0  # a cache write's price, as a multiple of input
+QUOTA_COLUMNS = ("epoch", "five_hour_pct", "five_hour_resets", "seven_day_pct", "seven_day_resets")
+QUOTA_WINDOWS = (("7-day", "seven_day", 7 * 86400), ("5-hour", "five_hour", 5 * 3600))
+QUOTA_GAP = 15 * 60     # a wider gap between two log rows is not a span
+QUOTA_FEW_POINTS = 5    # fewer points gained than this: say the size is rough
+QUOTA_SAME_RESET = 60   # reset times this close are one window
 
 def die(msg, code=2):
     sys.stderr.write("token-meter: %s\n" % msg)
@@ -115,6 +162,8 @@ ap.add_argument("--prs", action="store_true")
 ap.add_argument("--ledger")
 ap.add_argument("--budget", type=int, default=150000)
 ap.add_argument("--out")
+ap.add_argument("--prices")
+ap.add_argument("--quota-log")
 a = ap.parse_args()
 
 now = parse_time(os.environ.get("TOKEN_METER_NOW")) or time.time()
@@ -162,6 +211,106 @@ def project_root(cwd):
         root_cache[cwd] = holder(cwd, roots)
     return root_cache[cwd]
 
+# ---- the price table ----
+
+def number(s):
+    try:
+        x = float(s)
+    except ValueError:
+        return None
+    return x if 0 <= x < float("inf") else None
+
+def read_prices(text, origin):
+    """model -> [(prompt_over, (input, output, cache read, 5m write, 1h write))], by prompt_over."""
+    table = collections.defaultdict(list)
+    for i, line in enumerate(text.splitlines(), 1):
+        f = [x.strip() for x in line.split("\t")]
+        if not f[0] or f[0].startswith("#") or f[0] == "model":
+            continue  # blank, a comment, the header row
+        f += [""] * (7 - len(f))
+        nums = [number(x) if x else None for x in f[1:7]]
+        if nums[0] is None or any(x and v is None for x, v in zip(f[1:7], nums)):
+            die("%s line %d: input must be a price, the others a price or empty" % (origin, i))
+        inp, out, read_, w5, w1, over = nums
+        table[f[0]].append((over or 0, (inp, out, read_, inp * WRITE_5M if w5 is None else w5,
+                                        inp * WRITE_1H if w1 is None else w1)))
+    for rows in table.values():
+        rows.sort(key=lambda r: r[0])
+    return dict(table)
+
+if a.prices:
+    try:
+        with open(a.prices, encoding="utf-8-sig", errors="replace") as fh:
+            prices = read_prices(fh.read(), a.prices)
+    except OSError as e:
+        die("cannot read the price table: %s" % e)
+else:
+    prices = read_prices(DEFAULT_PRICES, "the built-in price table")
+
+# What may follow a table's model name in a transcript's model id: nothing, a
+# date (-20260101), or a mark such as [1m]; not another version number.
+ID_SUFFIX = re.compile(r"(?:$|[@\[:]|-(?:\d{6,}|latest|v\d))")
+rows_cache = {}
+def price_rows(model):
+    if model not in rows_cache:
+        best = None
+        for key in prices:
+            if (model.startswith(key) and ID_SUFFIX.match(model[len(key):])
+                    and (best is None or len(key) > len(best))):
+                best = key
+        rows_cache[model] = prices.get(best)
+    return rows_cache[model]
+
+def price(c):
+    """USD of a call as (fresh, writes, reads, output) and its input price, or (None, None)."""
+    p = None
+    for over, row in price_rows(c.model) or ():
+        if c.ctx > over or not over:
+            p = row
+    if p is None:
+        return None, None
+    parts = ((c.fresh, p[0]), (c.write - c.w1, p[3]), (c.w1, p[4]), (c.read, p[2]), (c.out, p[1]))
+    if any(k and rate is None for k, rate in parts):
+        return None, None
+    usd = [k * rate / 1e6 if k else 0.0 for k, rate in parts]
+    return (usd[0], usd[1] + usd[2], usd[3], usd[4]), p[0]
+
+# ---- the quota log: the plan's usage percentages, as a status line saw them ----
+
+def read_quota(path):
+    """Per window kind, the rows in the report window as (time, percentage, reset time)."""
+    rows = dict((kind, []) for _, kind, _ in QUOTA_WINDOWS)
+    count = 0
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            head = fh.readline().rstrip("\r\n").split("\t")
+            missing = [k for k in QUOTA_COLUMNS if k not in head]
+            if missing:
+                die("%s: the header lacks %s" % (path, ", ".join(missing)))
+            for line in fh:
+                row = dict(zip(head, (x.strip() for x in line.rstrip("\r\n").split("\t"))))
+                t = number(row.get("epoch") or "")
+                if t is None or t < since or t >= until:
+                    continue
+                count += 1
+                for _, kind, _ in QUOTA_WINDOWS:
+                    p, r = number(row.get(kind + "_pct") or ""), number(row.get(kind + "_resets") or "")
+                    if p is not None and r is not None:
+                        rows[kind].append((t, p, r))
+    except OSError as e:
+        die("cannot read the quota log: %s" % e)
+    for kind in rows:
+        rows[kind].sort()
+    return count, rows
+
+quota_log = a.quota_log
+if quota_log is None:
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    quota_log = os.path.join(state, "agent-harness", "quota-log.tsv")
+    if not os.path.isfile(quota_log):
+        quota_log = None
+quota_rows, quota = read_quota(quota_log) if quota_log else (0, {})
+
 # ---- the ledger: launches opened in the window, and their trials ----
 
 def read_ledger(path):
@@ -198,8 +347,10 @@ live, trials = read_ledger(a.ledger) if a.ledger else ({}, [])
 # ---- the scan ----
 
 class Call(object):
-    __slots__ = ("t", "model", "fresh", "write", "read", "out", "session", "agent", "role", "cwd", "branch",
-                 "by_start")
+    # write: every cache write; w1: its part with the 1-hour TTL; split: the
+    # usage record said which part. usd, base: see price(). kept: in the project.
+    __slots__ = ("t", "model", "fresh", "write", "w1", "split", "read", "out", "session", "agent", "role", "cwd",
+                 "branch", "by_start", "kept", "usd", "base")
     @property
     def ctx(self):
         return self.fresh + self.write + self.read
@@ -246,8 +397,7 @@ def meta_type(path):
     except (OSError, ValueError, AttributeError):
         return ""
 
-calls = {}       # (message.id, requestId) -> Call, in the window and the project
-dropped = set()  # the same keys, for window calls of other projects
+calls = {}  # (message.id, requestId) -> Call, in the window; `kept` when in the project
 
 def scan(path):
     # <folder>/<session>.jsonl is a main session; its subagents write
@@ -280,6 +430,9 @@ def scan(path):
             fresh, write, read_, out = [count(u.get(k)) for k in USAGE]
             if fresh + write + read_ + out == 0:
                 continue  # a synthetic message, not a call
+            ttl = u.get("cache_creation")
+            split = isinstance(ttl, dict)
+            w1 = count(ttl.get("ephemeral_1h_input_tokens")) if split else 0
             key = (m.get("id"), d.get("requestId"))
             if key == (None, None):
                 key = (path, lineno)
@@ -287,22 +440,21 @@ def scan(path):
             if c is not None:
                 c.fresh, c.write = max(c.fresh, fresh), max(c.write, write)
                 c.read, c.out = max(c.read, read_), max(c.out, out)
+                c.w1, c.split = max(c.w1, w1), c.split or split
                 continue
-            if key in dropped:
-                continue
-            cwd, by_start = text(d.get("cwd")), False
+            cwd, by_start, kept = text(d.get("cwd")), False, True
             if roots is not None and project_root(cwd) is None:
-                if not started_in_project(session_file):
-                    dropped.add(key)
-                    continue
-                by_start = True
+                by_start = kept = started_in_project(session_file)
             c = calls[key] = Call()
             c.t, c.fresh, c.write, c.read, c.out = t, fresh, write, read_, out
+            c.w1, c.split, c.kept = w1, split, kept
             c.cwd, c.by_start, c.branch = cwd, by_start, text(d.get("gitBranch"))
             c.model = text(m.get("model")) or "(unknown)"
             c.session = text(d.get("sessionId")) or file_session
             agent = text(d.get("agentId"))
-            if in_sub or agent or d.get("isSidechain"):
+            if not kept:
+                c.agent = c.role = ""  # counted for the plan quota only
+            elif in_sub or agent or d.get("isSidechain"):
                 if meta is None:
                     meta = meta_type(path) if in_sub else ""
                 c.agent = agent or name
@@ -332,10 +484,13 @@ sys.stderr.write("token-meter: read %d transcript files (%.0f MB) in %.1f s\n"
 # ---- sums ----
 
 class Sum(object):
-    __slots__ = ("calls", "fresh", "write", "read", "out", "models")
+    # usd: the API-equivalent of the priced calls as [fresh, writes, reads,
+    # output]; weighted: their price-weighted tokens; unpriced: the other calls.
+    __slots__ = ("calls", "fresh", "write", "read", "out", "models", "usd", "weighted", "unpriced", "unpriced_tok")
     def __init__(self):
-        self.calls = self.fresh = self.write = self.read = self.out = 0
+        self.calls = self.fresh = self.write = self.read = self.out = self.unpriced = self.unpriced_tok = 0
         self.models = collections.Counter()
+        self.usd, self.weighted = [0.0] * 4, 0.0
     def add(self, c):
         self.calls += 1
         self.fresh += c.fresh
@@ -343,6 +498,12 @@ class Sum(object):
         self.read += c.read
         self.out += c.out
         self.models[c.model] += c.tok
+        if c.usd is None:
+            self.unpriced += 1
+            self.unpriced_tok += c.tok
+        else:
+            self.usd = [x + y for x, y in zip(self.usd, c.usd)]
+            self.weighted += sum(c.usd) / c.base * 1e6 if c.base else 0.0
     def merge(self, s):
         self.calls += s.calls
         self.fresh += s.fresh
@@ -350,6 +511,13 @@ class Sum(object):
         self.read += s.read
         self.out += s.out
         self.models.update(s.models)
+        self.unpriced += s.unpriced
+        self.unpriced_tok += s.unpriced_tok
+        self.usd = [x + y for x, y in zip(self.usd, s.usd)]
+        self.weighted += s.weighted
+    @property
+    def cost(self):
+        return sum(self.usd)
     @property
     def inp(self):
         return self.fresh + self.write + self.read
@@ -372,7 +540,13 @@ by_bucket = collections.defaultdict(Sum)
 by_branch = collections.defaultdict(Sum)
 threads = {}  # (session, agent) -> one context: a main session or one subagent
 kept_by_start = 0
-ordered = sorted(calls.values(), key=lambda c: c.t)
+every = sorted(calls.values(), key=lambda c: c.t)  # all projects: what the plan's quota counted
+for c in every:
+    c.w1 = min(c.w1, c.write)  # a write not marked 1-hour is priced at the 5-minute rate
+    c.usd, c.base = price(c)
+ordered = [c for c in every if c.kept]
+write_1h = sum(c.w1 for c in ordered)
+write_unsplit = sum(c.write for c in ordered if not c.split)
 for c in ordered:
     total.add(c)
     by_model[c.model].add(c)
@@ -421,6 +595,22 @@ def per(tokens, count_):
 def plural(k, one, many):
     return "%d %s" % (k, one if k == 1 else many)
 
+def usd(x):
+    if x >= 1:
+        return "${:,.2f}".format(x)
+    return "$%.3f" % x if x else "$0"
+
+def cost_of(s):
+    """A sum's API-equivalent: of its priced calls, with the unpriced ones named."""
+    if not s.unpriced:
+        return usd(s.cost)
+    if s.unpriced == s.calls:
+        return "unpriced"
+    return "%s + %s unpriced" % (usd(s.cost), plural(s.unpriced, "call", "calls"))
+
+def span(seconds):
+    return "%d min" % round(seconds / 60.0) if seconds < 3600 else "%.1f h" % (seconds / 3600.0)
+
 def table(head, rows, texts=1):
     """A markdown table; the first `texts` columns are text, the rest numbers."""
     w("| " + " | ".join(head) + " |")
@@ -456,33 +646,52 @@ else:
     w("Project: `%s` (%s). Kept %s of the %s calls in the window; %s of those only because their "
       "session started in the project (their own folder is not one of its worktrees now)."
       % (os.path.basename(roots[0]) if roots else project, plural(len(roots), "worktree", "worktrees"),
-         whole(len(calls)), whole(len(calls) + len(dropped)), whole(kept_by_start)))
+         whole(len(ordered)), whole(len(calls)), whole(kept_by_start)))
 w("")
-w("These are token volumes, not costs. A cache read is counted at its full volume, although it is "
+w("Token counts are volumes, not costs. A cache read is counted at its full volume, although it is "
   "charged at a discount. **Tokens** = fresh input + cache writes + cache reads + output; the "
   "**context** of a call is its input side (the first three).")
 w("")
+w("**API-equivalent at list price** is the same volume at the API's published prices per model (%s), "
+  "each kind of token at its own rate. These are list prices for the same volume, not what a "
+  "subscription costs or what a bill would be."
+  % ("price table `%s`" % os.path.basename(a.prices) if a.prices else "built-in table, read " + PRICES_READ))
+w("")
 
-if not calls:
+if not ordered:
     w("No calls in the window.")
     w("")
 else:
     w("## 1. Totals")
     w("")
-    table(["measure", "value", "share of input side"], [
-        ["calls", whole(total.calls), ""],
-        ["fresh input", n(total.fresh), pct(total.fresh, total.inp)],
-        ["cache writes", n(total.write), pct(total.write, total.inp)],
-        ["cache reads", n(total.read), pct(total.read, total.inp)],
-        ["input side", n(total.inp), ""],
-        ["output", n(total.out), ""],
-        ["tokens", n(total.tok), ""],
-        ["mean context per call", per(total.inp, total.calls), ""],
-    ])
+    priced = total.unpriced < total.calls
+    at = [usd(x) if priced else "unpriced" for x in total.usd + [sum(total.usd[:3]), total.cost]]
+    table(["measure", "value", "share of input side", "API-equivalent at list price"], [
+        ["calls", whole(total.calls), "", ""],
+        ["fresh input", n(total.fresh), pct(total.fresh, total.inp), at[0]],
+        ["cache writes", n(total.write), pct(total.write, total.inp), at[1]],
+        ["cache reads", n(total.read), pct(total.read, total.inp), at[2]],
+        ["input side", n(total.inp), "", at[4]],
+        ["output", n(total.out), "", at[3]],
+        ["tokens", n(total.tok), "", at[5]],
+        ["mean context per call", per(total.inp, total.calls), "", ""],
+    ], texts=1)
+    if total.write:
+        w("Cache writes are priced by their TTL: %s at the 5-minute rate, %s at the 1-hour rate.%s"
+          % (n(total.write - write_1h), n(write_1h),
+             " %s of them came with no TTL split in the usage record and are priced at the 5-minute rate."
+             % n(write_unsplit) if write_unsplit else ""))
+        w("")
+    if total.unpriced:
+        w("The API-equivalent leaves out %s (%s tokens) that the price table gives no price for, in: %s."
+          % (plural(total.unpriced, "call", "calls"), n(total.unpriced_tok),
+             ", ".join("`%s`" % m for m, s in by_tokens(by_model) if s.unpriced)))
+        w("")
 
     w("## 2. By model")
     w("")
-    table(["model"] + SUM_HEAD, [[m] + sum_cols(s) for m, s in by_tokens(by_model)])
+    table(["model"] + SUM_HEAD + ["API-equivalent at list price"],
+          [[m] + sum_cols(s) + [cost_of(s)] for m, s in by_tokens(by_model)])
 
     w("## 3. Main session and subagents")
     w("")
@@ -533,7 +742,7 @@ def pull_requests():
     return None
 
 status = 0
-if a.prs and calls:
+if a.prs and ordered:
     w("## 6. Tokens per accepted result")
     w("")
     prs = pull_requests()
@@ -597,13 +806,13 @@ if a.prs and calls:
 
 # ---- 7. tokens per scarce run ----
 
-if a.ledger and calls:
+if a.ledger and ordered:
     w("## 7. Tokens per scarce run")
     w("")
-if a.ledger and calls and not live:
+if a.ledger and ordered and not live:
     w("The ledger has no launch opened in the window.")
     w("")
-elif a.ledger and calls:
+elif a.ledger and ordered:
     # Launches by where they were opened, oldest first, as (times, launches).
     from_cwd, from_session = {}, {}
     for L in sorted(live.values(), key=lambda L: (L["t"], L["id"])):
@@ -663,6 +872,106 @@ elif a.ledger and calls:
         rows.append([L["id"], stamp(L["t"]), ", ".join(L["targets"]) or "(no target)", k, whole(L["calls"]),
                      n(L["tok"]), per(L["tok"], k)])
     table(["launch", "opened", "targets", "trials", "calls", "tokens", "per trial"], rows, texts=3)
+
+# ---- 8. plan quota ----
+
+def quota_windows(rows):
+    """One record per reset time: what its counted spans gained and what was called in them."""
+    times = [c.t for c in every]
+    windows, w_ = [], None
+    for prev, row in zip([None] + rows, rows):
+        if w_ is None or abs(row[2] - w_["resets"]) > QUOTA_SAME_RESET:
+            w_ = {"resets": row[2], "points": 0.0, "outside": 0.0, "covered": 0.0, "sum": Sum()}
+            windows.append(w_)
+            continue
+        (t0, p0, _), (t1, p1, _) = prev, row
+        if p1 < p0:
+            continue  # the percentage fell: no reading to take from this span
+        if t1 - t0 > QUOTA_GAP:
+            w_["outside"] += p1 - p0
+            continue
+        w_["points"] += p1 - p0
+        w_["covered"] += t1 - t0
+        for c in every[bisect.bisect_right(times, t0):bisect.bisect_right(times, t1)]:
+            w_["sum"].add(c)  # t0 < c.t <= t1: the later row has seen the call
+    return windows
+
+def quota_cols(points, s):
+    """Tokens, price-weighted tokens and cost; the same per point; the same for 100 points."""
+    cols = [n(s.tok), n(s.weighted), usd(s.cost)]
+    if points <= 0:
+        return cols + ["n/a"] * 5
+    return cols + [n(s.tok / points), usd(s.cost / points),
+                   n(100 * s.tok / points), n(100 * s.weighted / points), usd(100 * s.cost / points)]
+
+if quota_log and not quota_rows:
+    w("## 8. Plan quota")
+    w("")
+    w("The quota log has no row in the window.")
+    w("")
+elif quota_log:
+    w("## 8. Plan quota")
+    w("")
+    w("The quota log has %s in the window. The quota belongs to the account, not to a project: this section "
+      "counts the calls of all projects in each span, whatever `--project` says."
+      % plural(quota_rows, "row", "rows"))
+    w("")
+    w("A window is the run of rows that share a reset time. In it, two rows next to each other, at most "
+      "%d minutes apart, whose percentage did not fall make a counted span: the points it gained are set "
+      "against the calls made in it. Wider gaps are left out, since use from another machine or app may "
+      "fall there. **Price-weighted** tokens count each token by its list price relative to a fresh input "
+      "token of its own model, because raw tokens mix cached reads with output. A **full window** is the "
+      "per-point figure times 100." % (QUOTA_GAP // 60))
+    w("")
+    for title, kind, length in QUOTA_WINDOWS:
+        w("### %s window" % title)
+        w("")
+        windows = quota_windows(quota.get(kind, []))
+        if not windows:
+            w("No row in the window has this percentage and its reset time.")
+            w("")
+            continue
+        both, points = Sum(), sum(x["points"] for x in windows)
+        for x in windows:
+            both.merge(x["sum"])
+        full = quota_cols(points, both)
+        if points > 0:
+            w("**A full %s window is about %s tokens (%s price-weighted), %s at list price**, implied by "
+              "the %.1f points gained in counted spans.%s"
+              % (title, full[5], full[6], full[7], points,
+                 " WARNING: fewer than %d points were observed, so this is a rough guess, not a measurement."
+                 % QUOTA_FEW_POINTS if points < QUOTA_FEW_POINTS else ""))
+        else:
+            w("No point was gained in a counted span, so no size can be implied yet.")
+        w("")
+        covered = sum(x["covered"] for x in windows)
+        w("Counted spans cover %s, %s of the length of %s; the percentage rose another %.1f points in the "
+          "gaps left out.%s"
+          % (span(covered), pct(covered, length * len(windows)), plural(len(windows), "window", "windows"),
+             sum(x["outside"] for x in windows),
+             " %s in the counted spans (%s tokens) are unpriced: they are in the tokens, not in the "
+             "price-weighted or API-equivalent figures."
+             % (plural(both.unpriced, "call", "calls"), n(both.unpriced_tok)) if both.unpriced else ""))
+        w("")
+        rows = []
+        for x in windows[-TOP_WINDOWS:]:
+            few = "no gain seen" if x["points"] <= 0 else "under %d points: rough" % QUOTA_FEW_POINTS
+            rows.append([stamp(x["resets"]), span(x["covered"]), "%.1f" % x["points"]]
+                        + quota_cols(x["points"], x["sum"])
+                        + ["" if x["points"] >= QUOTA_FEW_POINTS else few])
+        if len(windows) > 1:
+            rows.append(["all %d windows" % len(windows), span(covered), "%.1f" % points] + full + [""])
+        table(["window resets (UTC)", "covered", "points gained", "tokens", "price-weighted", "API-equivalent",
+               "tokens per point", "cost per point", "full window: tokens", "full window: price-weighted",
+               "full window: API-equivalent", "note"], rows)
+        if len(windows) > TOP_WINDOWS:
+            w("The %d latest windows are shown; the total holds all %d." % (TOP_WINDOWS, len(windows)))
+            w("")
+    w("Limits: use from other devices or from the chat apps counts toward the percentage but not toward "
+      "this machine's volume, so the implied size reads low when there was any. How the vendor weights "
+      "cached reads and model tiers is not published, so this is an estimate for this machine's mix of "
+      "models and cache use, not the plan's quota in tokens.")
+    w("")
 
 report = "\n".join(lines).rstrip("\n") + "\n"
 if a.out:
