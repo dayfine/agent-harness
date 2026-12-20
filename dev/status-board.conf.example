@@ -80,3 +80,18 @@ $HOME/src/beta
 # create, merge, comment ...; see the script).
 #REPORT_WRITE_TOOLS="Write Edit MultiEdit NotebookEdit"
 #REPORT_CHANGE_COMMANDS='\b(git|jj) +(commit|push)\b'
+
+# no output: a session that spent more than this many tokens in the window with no PR,
+# commit or milestone in it and no message from the human.
+#REPORT_NO_OUTPUT_TOKENS=20000000
+
+# Milestones: what each project counts as progress, from a command it supplies (the header of
+# dev/lib/team-report.sh has the whole contract). Lines "PROJECT-FOLDER-NAME<TAB>COMMAND"; the
+# command gets REPORT_SINCE_EPOCH, REPORT_UNTIL_EPOCH and REPORT_PROJECT_DIR and prints
+# "KEY<TAB>LABEL<TAB>COUNT[<TAB>DETAIL]" lines, KEY a session id prefix, a worktree path, a
+# branch or * for the project. Every project above with sessions must supply one, else the
+# report says NOT SUPPLIED. Counts come from records a program wrote (a results table, a
+# ledger, git, the tracker), never from what an agent said it did, and each label names a
+# thing a person could verify. Check a counter with: team-report.sh milestones --check
+#REPORT_MILESTONES="my-project	sh dev/count-milestones.sh"
+#REPORT_MILESTONES_TIMEOUT=20

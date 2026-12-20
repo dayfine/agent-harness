@@ -18,8 +18,9 @@ PROG = "team-report"
 agent_sessions.PROG = PROG
 WIDTH = 100                 # columns of the text format
 LABEL = 10                  # width of a label in a session's block
-TABLE_SESSION = 36          # columns the table's SESSION keeps when EVIDENCE is long
-TABLE_FIXED = (("VERDICT", 14), ("TOKENS", 7), ("CALLS", 6), ("CTX", 6))
+TABLE_MILESTONES = 10       # columns MILESTONES keeps at least; SESSION has the rest and wraps
+TABLE_FIXED = (("VERDICT", 14), ("TOKENS", 6), ("CALLS", 6), ("CTX", 6), ("PRS OPENED", 6), ("PRS MERGED", 6),
+               ("COMMITS", 7))
 ANSI = {"red": "\033[31m", "amber": "\033[33m", "green": "\033[32m", "grey": "\033[2m"}
 # Discord's limits for one webhook message (its developer docs, "Embed Limits"), and ours.
 EMBEDS_MAX = 10             # embeds in one message
@@ -30,7 +31,7 @@ EMBED_LABEL = 80            # characters of a label in the embed that only names
 EMBED_ABOUT = 160           # characters of a session's goal or recap
 EMBED_NEEDS = 300           # characters of what a session needs from the human
 EMBED_COLOURS = {"red": 0xED4245, "amber": 0xF0B232, "green": 0x57F287, "grey": 0x95A5A6}
-EMBED_ORDER = ("waiting on you", "spinning", "stale", "idle-burn")
+EMBED_ORDER = ("waiting on you", "spinning", "stale", "idle-burn", "no output")
 NAME_GOAL = 60              # characters of a goal in the names listing
 LAST_CHARS = 200            # characters of a last message shown in place of a recap
 GOAL_CHARS = 300            # characters of a goal
@@ -62,8 +63,12 @@ HUMAN_ACTION = re.compile(r"(?i)\b(needs? you\b|need your|waiting (on|for) you|f
                           r"|your (call|decision|choice|review|approval|answer|input|go-ahead|turn|confirmation)\b"
                           r"|you (choose|decide|pick|approve|confirm)\b)")
 RECAP_HINT = re.compile(r"(?i)\s*\([^()]*\brecaps?\b[^()]*\)\s*$")
-VERDICTS = ("waiting on you", "stale", "idle-burn", "spinning", "on track", "active", "quiet")
-RANK = {"waiting on you": 0, "stale": 1, "idle-burn": 1, "spinning": 1, "on track": 2, "active": 3, "quiet": 4}
+VERDICTS = ("waiting on you", "stale", "idle-burn", "no output", "spinning", "on track", "active", "quiet")
+RANK = {"waiting on you": 0, "stale": 1, "idle-burn": 1, "no output": 1, "spinning": 1, "on track": 2, "active": 3,
+        "quiet": 4}
+MILESTONE_LINE = re.compile(r"(?mi)^[ \t>*_#-]*Milestone:[*_]*[ \t]*(.*)$")
+MILESTONE_DETAIL = 80       # characters of a milestone's items in a session's block
+CHECK_DAYS = 7              # days of the human's table in milestones --check
 CI = {"SUCCESS": "ok", "FAILURE": "fail", "ERROR": "fail", "PENDING": "run", "EXPECTED": "run"}
 PR_QUERY = ("number state isDraft title createdAt mergedAt closedAt "
             "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }")
@@ -129,6 +134,15 @@ def goal_line(text):
     return rest.strip(" *_")
 
 
+def milestone_line(text):
+    """The label after "Milestone:" at the start of a line, as goal_line() reads a goal."""
+    found = MILESTONE_LINE.search(text or "")
+    if not found:
+        return ""
+    rest = found.group(1).strip() or (text[found.end():].strip().splitlines() or [""])[0]
+    return rest.strip(" *_")
+
+
 def needs_you(text):
     """The sentence after "Needs you:" in a message; "" when there is none or it asks nothing."""
     found = NEEDS_YOU.search(text or "")
@@ -152,6 +166,7 @@ class Activity(object):
         self.prs = {}               # (repository, number) -> url, in the order of their latest link
         self.goal = None            # (text, where it was stated)
         self.first_human = self.said_goal = None
+        self.milestone = self.said_milestone = None     # the label a Milestone: line names
         self.last_end = self.last_text = None   # (text, time[, message id]) of an assistant message
         self.last_human = self.first = None
         self.open = self.fired = self.cut = False
@@ -254,6 +269,7 @@ class Activity(object):
             self.first_human = text if self.first_human is None else self.first_human
             if typed_goal(text):
                 self.goal = (typed_goal(text), "/goal")
+            self.milestone = milestone_line(text) or self.milestone
 
     def assistant(self, entry, when, side):
         message = entry["message"] if isinstance(entry.get("message"), dict) else {}
@@ -284,6 +300,7 @@ class Activity(object):
                 said = self.last_text[0] + "\n" + said      # one message, written a block per line
             self.last_text = (said, when, ident)
             self.said_goal = goal_line(said) or self.said_goal
+            self.said_milestone = milestone_line(said) or self.said_milestone
             if ended:
                 self.last_end = (said, when)
         if ended:
@@ -473,6 +490,244 @@ def pr_facts(repository, numbers, hosts, cache_sec):
     return facts, None
 
 
+# ---------- milestones: what each project counts as progress ----------
+# REPORT_MILESTONES: lines "PROJECT-FOLDER-NAME<TAB>COMMAND" (the header of team-report.sh).
+
+def milestone_commands():
+    commands = {}
+    for line in os.environ.get("REPORT_MILESTONES", "").splitlines():
+        name, tab, command = line.partition("\t")
+        if tab and name.strip() and command.strip() and not name.strip().startswith("#"):
+            commands[name.strip()] = command.strip()
+    return commands
+
+
+def configured_projects():
+    """{project folder name: its main worktree} of BOARD_PROJECTS (else this repo)."""
+    found = {}
+    for root in project_roots():
+        top = toplevel(root) if os.path.isdir(root) else None
+        main = main_worktree(top) if top else root.rstrip("/")
+        found.setdefault(os.path.basename(main), main)
+    return found
+
+
+def project_folder_of(name, reports):
+    folder = configured_projects().get(name)
+    for report in reports:
+        cwd = report["row"].get("cwd")
+        if not folder and report["row"]["home"] == name and cwd and toplevel(cwd):
+            folder = main_worktree(toplevel(cwd))
+    return folder
+
+
+def run_counter(command, folder, since, until):
+    """(output, None) or (None, why it failed): the project's command over [since, until)."""
+    env = dict(os.environ, REPORT_SINCE_EPOCH=str(int(since)), REPORT_UNTIL_EPOCH=str(int(until)),
+               REPORT_PROJECT_DIR=folder)
+    timeout = int_setting("REPORT_MILESTONES_TIMEOUT", 20)
+    try:
+        done = subprocess.run(["sh", "-c", command], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "no answer in %ds" % timeout
+    except OSError as error:
+        return None, type(error).__name__
+    if done.returncode:
+        return None, "exit %d" % done.returncode
+    return done.stdout.decode("utf-8", "replace"), None
+
+
+def parse_counter(text):
+    """(rows, bad): rows {key, label, count, detail} of KEY<TAB>LABEL<TAB>COUNT[<TAB>DETAIL]
+    lines; bad the (line number, line) of the others. Blank lines are passed over."""
+    rows, bad = [], []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        cells = line.split("\t")
+        if len(cells) in (3, 4) and cells[0].strip() and cells[1].strip() and re.match(r"^\d+$", cells[2].strip()):
+            rows.append({"key": cells[0].strip(), "label": " ".join(clean(cells[1]).split()),
+                         "count": int(cells[2].strip()), "detail": cells[3].strip() if len(cells) == 4 else ""})
+        else:
+            bad.append((number, line))
+    return rows, bad
+
+
+def milestone_matches(key, report):
+    """A key names a session by its id (or the id it had), a worktree it worked in, or a branch."""
+    if key == "*":
+        return False
+    if len(key) >= NAME_PREFIX_MIN and any(i and i.startswith(key) for i in (report["id"], report["row"].get("was"))):
+        return True
+    return key in report["worktrees"] or os.path.realpath(key) in report["worktrees"] or key in report["branches"]
+
+
+def add_up(rows):
+    """[{label, count, items}] with each label once, in the order first seen."""
+    summed = collections.OrderedDict()
+    for row in rows:
+        mark = summed.setdefault(row["label"], {"label": row["label"], "count": 0, "items": []})
+        mark["count"] += row["count"]
+        mark["items"] += [item.strip() for item in row["detail"].split(",") if item.strip()]
+    return list(summed.values())
+
+
+def milestones_for(reports, start, now, notes):
+    """Run each project's command once and give every session its milestones and ms_state (ok,
+    not supplied, unavailable, none). Returns the header's facts: the project rows, the projects
+    that supply none, and the ones whose command failed."""
+    commands, configured = milestone_commands(), configured_projects()
+    found = {"project": [], "missing": [], "failed": []}
+    for name in sorted(set(report["row"]["home"] for report in reports)):
+        mine = [report for report in reports if report["row"]["home"] == name]
+        if name not in commands:
+            if name in configured:
+                found["missing"].append(name)
+                for report in mine:
+                    report["ms_state"] = "not supplied"
+            continue
+        folder = project_folder_of(name, reports)
+        output, failed = run_counter(commands[name], folder, start, now) if folder else (None, "no project folder")
+        if failed:
+            found["failed"].append((name, failed))
+            for report in mine:
+                report["ms_state"] = "unavailable"
+            continue
+        rows, bad = parse_counter(output)
+        if bad:
+            notes.append("milestones of %s: %s not read (team-report.sh milestones --check %s)" % (
+                name, some(len(bad), "line"), name))
+        found["project"] += [(name, mark) for mark in add_up([row for row in rows if row["key"] == "*"])]
+        for report in mine:
+            report["ms_state"] = "ok"
+            report["milestones"] = add_up([row for row in rows if milestone_matches(row["key"], report)])
+    return found
+
+
+def focus_count(report):
+    return sum(m["count"] for m in report["milestones"] if m["label"].lower() == report["focus"].lower())
+
+
+def milestone_brief(report, number="%d", items=False):
+    """A session's milestones: its own Milestone: label first; NOT SUPPLIED or unavailable when
+    the project gives none."""
+    if report["ms_state"] == "not supplied":
+        return "NOT SUPPLIED"
+    if report["ms_state"] == "unavailable":
+        return "unavailable"
+    if report["ms_state"] == "none":
+        return "-"
+    marks = sorted(report["milestones"], key=lambda m: m["label"].lower() != report["focus"].lower())
+    if report["focus"] and not focus_count(report):
+        marks.insert(0, {"label": report["focus"], "count": 0, "items": []})
+    text = [(number + " %s") % (m["count"], m["label"])
+            + (" (%s)" % cut(", ".join(m["items"]), MILESTONE_DETAIL) if items and m["items"] else "") for m in marks]
+    return " \u00b7 ".join(text) or "none"
+
+
+def milestone_header(team):
+    """The header's lines about milestones: (label, text)."""
+    found, lines = team["milestones"], []
+    if found["project"]:
+        lines.append(("Project milestones", "; ".join("%s: %d %s" % (name, mark["count"], mark["label"])
+                                                    for name, mark in found["project"])))
+    if found["missing"]:
+        lines.append(("milestones", "NOT SUPPLIED (%s)" % ", ".join(found["missing"])))
+    if found["failed"]:
+        lines.append(("milestones", "unavailable (%s)" % "; ".join("%s: %s" % item for item in found["failed"])))
+    return lines
+
+
+def check_milestones(name, command, folder, now, out):
+    """Run a project's command by the rules of a counter; print a line per rule. True if all pass."""
+    until = int(now)
+    since, mid = until - 86400, until - 43200
+    out.append("milestones of %s: %s (in %s)" % (name, command, folder))
+    results = []
+    first, failed = run_counter(command, folder, since, until)
+    results.append(("runs", failed is None, failed or "exit 0 within %ds" % int_setting("REPORT_MILESTONES_TIMEOUT", 20)))
+    if failed is None:
+        rows, bad = parse_counter(first)
+        results.append(("parses", not bad, "%s" % some(len(rows), "line") if not bad
+                        else "line %d: %s" % (bad[0][0], cut(bad[0][1], 60))))
+        again, failed = run_counter(command, folder, since, until)
+        same = failed is None and sorted(again.splitlines()) == sorted(first.splitlines())
+        results.append(("repeatable", same, "two runs over one window agree" if same
+                        else failed or "two runs over one window differ"))
+        halves = [run_counter(command, folder, a, b) for a, b in ((since, mid), (mid, until))]
+        if any(error for _, error in halves):
+            results.append(("additive", False, "a half window: " + next(error for _, error in halves if error)))
+        else:
+            totals = [collections.Counter() for _ in range(3)]
+            for total, text in zip(totals, [first] + [text for text, _ in halves]):
+                for row in parse_counter(text)[0]:
+                    total[(row["key"], row["label"])] += row["count"]
+            wrong = [k for k in set(totals[0]) | set(totals[1]) | set(totals[2]) if totals[0][k] != totals[1][k] + totals[2][k]]
+            results.append(("additive", not wrong, "the window's counts are the sum of its halves' (split at %s)"
+                            % stamp(mid) if not wrong else "%s %s: %d over the window, %d + %d over its halves" % (
+                                wrong[0][0], wrong[0][1], totals[0][wrong[0]], totals[1][wrong[0]], totals[2][wrong[0]])))
+        listed = [row for row in rows if row["detail"]]
+        wrong = [row for row in listed if len([i for i in row["detail"].split(",") if i.strip()]) != row["count"]]
+        results.append(("detail", not wrong, "%s with items, each as many as its count" % some(len(listed), "line")
+                        if not wrong else "%s %s: count %d, %d items" % (
+                            wrong[0]["key"], wrong[0]["label"], wrong[0]["count"],
+                            len([i for i in wrong[0]["detail"].split(",") if i.strip()]))))
+        empty, failed = run_counter(command, folder, until, until)
+        zero = failed is None and not any(row["count"] for row in parse_counter(empty)[0])
+        results.append(("empty window", zero, "nothing counted when since = until" if zero
+                        else failed or "counts in a window of no time"))
+    out += ["  %s  %s %s" % ("PASS" if ok else "FAIL", cell(rule, 13), why) for rule, ok, why in results]
+    if failed is None or results[0][1]:
+        out += days_table(command, folder, now)
+    return all(ok for _, ok, _ in results)
+
+
+def days_table(command, folder, now):
+    """For a human's eye: each label's count on each of the last CHECK_DAYS days (local)."""
+    today = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    days, counts = [], collections.OrderedDict()
+    for back in range(CHECK_DAYS - 1, -1, -1):
+        begin = time.mktime(time.localtime(today - back * 86400 + 43200)[:3] + (0, 0, 0, 0, 0, -1))
+        end = min(now, time.mktime(time.localtime(begin + 129600)[:3] + (0, 0, 0, 0, 0, -1)))
+        days.append(time.strftime("%m-%d", time.localtime(begin)))
+        text, failed = run_counter(command, folder, begin, end)
+        rows = parse_counter(text)[0] if text else []
+        whole = set(row["label"] for row in rows if row["key"] == "*")
+        for row in rows:
+            if row["key"] == "*" or row["label"] not in whole:
+                counts.setdefault(row["label"], [0] * CHECK_DAYS)[len(days) - 1] += row["count"]
+    width = max([len("LABEL")] + [len(label) for label in counts])
+    lines = ["  last %d days (local), * rows where a label has them, else every key:" % CHECK_DAYS,
+             "    " + cell("LABEL", width) + "".join(cell(day, 7, True) for day in days)]
+    lines += ["    " + cell(label, width) + "".join(cell(str(n), 7, True) for n in per_day) for label, per_day in counts.items()]
+    return lines if counts else lines[:1] + ["    (nothing counted)"]
+
+
+def milestones_main(argv):
+    parser = Parser(prog="team-report.sh milestones", allow_abbrev=False,
+                    description="Check each project's milestone counter (REPORT_MILESTONES) by the rules of a counter.")
+    parser.add_argument("--check", action="store_true", required=True, help="run the checks")
+    parser.add_argument("project", nargs="?", help="only this project (its folder name)")
+    parser.add_argument("--config", metavar="FILE", help="the board's config file (a sourced shell file)")
+    opts = parser.parse_args(argv)
+    commands = milestone_commands()
+    if opts.project and opts.project not in commands:
+        usage_error("no REPORT_MILESTONES line for %s" % opts.project)
+    if not commands:
+        usage_error("REPORT_MILESTONES names no project")
+    out, passed = [], True
+    for name in [opts.project] if opts.project else sorted(commands):
+        folder = configured_projects().get(name)
+        if not folder:
+            out.append("milestones of %s: FAIL, no project folder (add it to BOARD_PROJECTS)" % name)
+            passed = False
+            continue
+        passed = check_milestones(name, commands[name], folder, clock(), out) and passed
+    print("\n".join(out))
+    return 0 if passed else 1
+
+
 # ---------- the report ----------
 
 def rules():
@@ -485,6 +740,7 @@ def rules():
             "short": int_setting("REPORT_SHORT_REPLY", 300), "cap": int_setting("REPORT_TAIL_MB", 64) * 1024 * 1024,
             "budget": int_setting("BOARD_CONTEXT_BUDGET", 150000), "live": int_setting("BOARD_SESSION_WINDOW_MIN", 15) * 60,
             "cache": int_setting("BOARD_GH_CACHE_SEC", 120), "commands": commands,
+            "no_output": int_setting("REPORT_NO_OUTPUT_TOKENS", 20000000),
             "tools": set(setting("REPORT_WRITE_TOOLS", WRITE_TOOLS).split())}
 
 
@@ -520,9 +776,15 @@ def session_report(session_id, transcript, subagents, entry, ended, start, now, 
         or (late.said_goal and (late.said_goal, "its own Goal: line"))
     recap_time = now - row["recap_age"] if row["recap_age"] is not None else None
     recap = RECAP_HINT.sub("", row["recap"])
+    worktrees = set(top for top, _ in branches if top)
+    worktrees |= set(os.path.realpath(top) for top in worktrees)
     return {"id": session_id, "row": row, "did": did, "ended": ended, "cost": did.cost(rule["short"]),
             "name": row["title"], "silent": now - max(written) if written else None,
             "places": [place for place, _ in places.most_common()],
+            "worktrees": worktrees,
+            "branches": set(b for _, b in places if b and b != "-") | ({row["branch"]} if row["branch"] != "-" else set()),
+            "focus": did.milestone or did.said_milestone or late.milestone or late.said_milestone or "",
+            "milestones": [], "ms_state": "none",
             "commits": sum(n for n in counted if n) if any(n is not None for n in counted) else None,
             "runs": runs_of(session_id, sorted(set(top for top, _ in branches)), start),
             "live_subs": sum(1 for _, mtime in subagents if now - mtime <= rule["live"]),
@@ -547,7 +809,16 @@ def to_show(report, start):
         (len(merged), "PR merged", "PRs merged", "merged"), (len(opened), "PR opened", "PRs opened", "opened"),
         (len(unchecked), "PR linked", "PRs linked", "linked"),
         (report["runs"]["pass"], "run passed", "runs passed", "run passed" if report["runs"]["pass"] == 1 else "runs passed"),
+        (sum(m["count"] for m in report["milestones"]), "milestone", None, "milestones"),
         (report["did"].writes, "call that writes", "calls that write", "write" if report["did"].writes == 1 else "writes")) if item[0]]
+
+
+def delivered(report, start):
+    """(opened, merged, unchecked): this session's linked PRs opened and merged in the window,
+    and the ones whose state was not checked."""
+    opened = sum(1 for pr in report["prs"] if (pr.get("created") or 0) >= start)
+    merged = sum(1 for pr in report["prs"] if (pr.get("merged") or 0) >= start)
+    return opened, merged, sum(1 for pr in report["prs"] if "state" not in pr)
 
 
 def judge(report, rule, start):
@@ -561,6 +832,10 @@ def judge(report, rule, start):
         return "idle-burn", "%d of %s changed nothing and hold %d%% of its calls (%s tokens)" % (
             cost["idle_wakes"], some(len(did.wakes), "wake"), cost["idle_calls"] * 100 // cost["calls"],
             volume(cost["idle_tokens"]))
+    if cost["tokens"] > rule["no_output"] and not report["prs"] and not report["commits"] \
+            and not any(m["count"] for m in report["milestones"]) and not did.humans:
+        return "no output", "%s tokens in the window and no PR, commit or milestone, and no message from you" % (
+            volume(cost["tokens"]))
     if runs["held"]:
         return "spinning", "; ".join("target %s is %s" % item for item in sorted(runs["held"].items()))
     if cost["calls"] >= rule["spin"] and not shown:
@@ -627,13 +902,17 @@ def gather(opts, now):
     if skipped and wanted:
         notes.append("PR states not checked: %s" % skipped)
 
+    milestones = milestones_for(reports, start, now, notes)
     for report in reports:
         report["verdict"], report["why"] = judge(report, rule, start)
+        report["opened"], report["merged"], report["unchecked"] = delivered(report, start)
+        if report["focus"] and report["ms_state"] == "ok" and not focus_count(report):
+            report["why"] += "; its milestone \u201c%s\u201d did not move" % report["focus"]
     reports.sort(key=lambda r: (RANK[r["verdict"]], VERDICTS.index(r["verdict"]) if RANK[r["verdict"]] == 1 else 0,
                                 -r["cost"]["tokens"], r["name"]))
     waste = max(reports, key=lambda r: r["cost"]["idle_tokens"]) if reports else None
     return {"now": now, "hours": opts.hours, "start": start, "budget": rule["budget"], "reports": reports, "notes": notes,
-            "quota": quota,
+            "quota": quota, "milestones": milestones,
             "waste": waste if waste and waste["cost"]["idle_tokens"] else None,
             "calls": sum(r["cost"]["calls"] for r in reports), "tokens": sum(r["cost"]["tokens"] for r in reports)}
 
@@ -641,21 +920,30 @@ def gather(opts, now):
 # ---------- what a session's block says ----------
 
 def tag(report):
-    return report["verdict"].upper() + (" + OVER BUDGET" if report["over"] else "")
+    return report["verdict"].upper()
 
 
 def tally(team):
     counts = collections.Counter(report["verdict"] for report in team["reports"])
+    return ", ".join("%d %s" % (counts[v], v) for v in VERDICTS if counts[v])
+
+
+def context_line(team):
     over = sum(1 for report in team["reports"] if report["over"])
-    return ", ".join("%d %s" % (counts[v], v) for v in VERDICTS if counts[v]) + ("; %d over budget" % over if over else "")
+    return "%d of %d sessions over %dk" % (over, len(team["reports"]), team["budget"] // 1000)
+
+
+def share(part, whole):
+    return "%.1f %%" % (part * 100.0 / whole) if whole else "-"
 
 
 def waste_line(team):
     waste = team["waste"]
     if not waste:
         return "none: no wake that changed nothing"
-    return "%s: %s tokens in %s that changed nothing" % (tidy(waste["name"]), volume(waste["cost"]["idle_tokens"]),
-                                                         some(waste["cost"]["idle_wakes"], "wake"))
+    return "%s: %s tokens (%s of the window) in %s that changed nothing" % (
+        tidy(waste["name"]), volume(waste["cost"]["idle_tokens"]), share(waste["cost"]["idle_tokens"], team["tokens"]),
+        some(waste["cost"]["idle_wakes"], "scheduled wake"))
 
 
 def state_line(report):
@@ -679,8 +967,7 @@ def state_line(report):
 
 
 def why_line(report, budget):
-    over = "; over budget: context %s of %s" % (volume(report["context"]), volume(budget)) if report["over"] else ""
-    return report["why"] + over
+    return report["why"]
 
 
 def goal_text(report):
@@ -722,9 +1009,26 @@ def prs_line(report, shown=PR_SHOWN):
         len(prs), ", ".join("%d %s" % (states[k], k) for k in ("merged", "open", "closed", "not checked") if states[k]), named)
 
 
-def evidence_line(report):
+def opened_cell(report):
+    return "%d+%d?" % (report["opened"], report["unchecked"]) if report["unchecked"] else str(report["opened"])
+
+
+def commits_cell(report):
+    return "?" if report["commits"] is None else str(report["commits"])
+
+
+def delivered_line(report):
+    """What the session delivered in the window: PRs, commits, milestones."""
+    prs = "PRs %d opened, %d merged" % (report["opened"], report["merged"])
+    if report["unchecked"]:
+        prs += " (%d not checked)" % report["unchecked"]
+    marks = milestone_brief(report, items=True) if report["ms_state"] != "none" else "(no counter for this project)"
+    return "%s; commits %s; milestones: %s" % (prs, commits_cell(report), marks)
+
+
+def activity_line(report):
     did, runs = report["did"], report["runs"]
-    parts = ["commits: %s" % ("?" if report["commits"] is None else report["commits"])]
+    parts = []
     if runs["ledger"]:
         parts.append("runs: %d passed, %d failed" % (runs["pass"], runs["fail"]))
     parts += [some(did.writes, "call that writes", "calls that write"), some(did.turns or len(did.end_ids), "turn"),
@@ -780,16 +1084,9 @@ def tone(report):
     """How a session's verdict is coloured: red, amber, green or grey."""
     if report["verdict"] in ("stale", "spinning", "idle-burn"):
         return "red"
-    if report["verdict"] == "waiting on you" or report["over"]:
+    if report["verdict"] in ("waiting on you", "no output"):
         return "amber"
     return "grey" if report["verdict"] == "quiet" else "green"
-
-
-def evidence_brief(report, number="%d"):
-    """What a session has to show, as counts: '23 commits · 5 merged · 16 opened'. Its calls
-    that write are counted only when it has nothing else."""
-    shown = [item for item in report["shown"] if item[1] != "call that writes"] or report["shown"]
-    return " \u00b7 ".join((number + " %s") % (item[0], item[3]) for item in shown) or "nothing yet"
 
 
 def context_brief(report):
@@ -797,27 +1094,32 @@ def context_brief(report):
 
 
 def table(team, colour):
-    """A row per session: SESSION, VERDICT, TOKENS, CALLS, CTX, EVIDENCE, the numbers to the
-    right, within WIDTH columns."""
+    """A row per session: SESSION, VERDICT, TOKENS, CALLS, CTX, PRS OPENED, PRS MERGED, COMMITS,
+    MILESTONES, the numbers to the right, within WIDTH columns. A name too long for its column
+    goes on to the next lines; MILESTONES is what is cut."""
     rows = [(tidy(r["name"]), r["verdict"].upper(), volume(r["cost"]["tokens"]), "{:,}".format(r["cost"]["calls"]),
-             context_brief(r) + ("!" if r["over"] else ""), evidence_brief(r), tone(r)) for r in team["reports"]]
-    room = WIDTH - 2 - sum(width + 2 for _, width in TABLE_FIXED)       # for the first and the last column
-    name = max([len("SESSION")] + [columns(row[0]) for row in rows])
-    evidence = max([len("EVIDENCE")] + [columns(row[5]) for row in rows])
-    if name + evidence > room:
-        name = min(name, max(room - evidence, TABLE_SESSION))
-        evidence = room - name
+             context_brief(r) + ("!" if r["over"] else ""), opened_cell(r), str(r["merged"]), commits_cell(r),
+             milestone_brief(r), tone(r)) for r in team["reports"]]
+    room = WIDTH - sum(width + 2 for _, width in TABLE_FIXED) - 2      # for the first and the last column
+    name = min(max([len("SESSION")] + [columns(row[0]) for row in rows]), room - TABLE_MILESTONES)
+    marks = room - name
 
     def line(cells, paint=""):
         verdict = cell(cells[1], TABLE_FIXED[0][1])
         if paint:
             verdict = paint + verdict + "\033[0m"
-        numbers = [cell(text, width, True) for text, (_, width) in zip(cells[2:5], TABLE_FIXED[1:])]
-        text = "  ".join([cell(cells[0], name), verdict] + numbers + [clip(cells[5], evidence)])
-        return text if paint else text.rstrip()
+        numbers = [cell(text, width, True) for text, (_, width) in zip(cells[2:8], TABLE_FIXED[1:])]
+        names = textwrap.wrap(cells[0], name) or [""]
+        names = names[:1] + [clip(" ".join(names[1:]), name)] if len(names) > 2 else names
+        text = "  ".join([cell(names[0], name), verdict] + numbers + [clip(cells[8], marks)])
+        return [text if paint else text.rstrip()] + [rest for rest in names[1:]]
 
-    return [line(("SESSION", "VERDICT", "TOKENS", "CALLS", "CTX", "EVIDENCE"))] \
-        + [line(row, ANSI[row[6]] if colour else "") for row in rows]
+    heads = [head for head, _ in TABLE_FIXED[1:]]
+    over = "  ".join([cell("", name), cell("", TABLE_FIXED[0][1])]
+                     + [cell(head.split(" ")[0] if len(head) > width else "", width, True) for head, width in TABLE_FIXED[1:]])
+    under = [head.split(" ", 1)[-1] if len(head) > width else head for head, width in TABLE_FIXED[1:]]
+    return [over.rstrip()] + line(["SESSION", "VERDICT"] + under + ["MILESTONES"])[:1] \
+        + [text for row in rows for text in line(row, ANSI[row[9]] if colour else "")]
 
 
 def as_text(team, colour=False):
@@ -825,7 +1127,9 @@ def as_text(team, colour=False):
     out += ["QUOTA " + quota_line(window, team["now"], WIDTH - len("QUOTA ")) for window in team["quota"]]
     out += field("verdicts", tally(team) or "no session") + field("cost", "%s, %s tokens (input side + output; a cache "
                                                                   "read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])))
-    out += field("waste", waste_line(team))
+    out += field("waste", waste_line(team)) + field("context", context_line(team))
+    for label, text in milestone_header(team):
+        out.append(clip("  %s: %s" % (label, text), WIDTH))
     if team["reports"]:
         out += [""] + table(team, colour)
     for report in team["reports"]:
@@ -836,7 +1140,8 @@ def as_text(team, colour=False):
             out += field("needs you", report["needs"])
         if report["row"]["link"]:
             out += field("link", report["row"]["link"])
-        out += field("evidence", evidence_line(report)) + field("PRs", prs_line(report)) + field("cost", cost_line(report), 3)
+        out += field("delivered", delivered_line(report), 3) + field("activity", activity_line(report))
+        out += field("PRs", prs_line(report)) + field("cost", cost_line(report), 3)
         if cap_note(report, team):
             out += field("note", cap_note(report, team))
     if team["notes"]:
@@ -849,14 +1154,17 @@ def as_markdown(team):
            "Last %g hours, %d session(s): %s." % (team["hours"], len(team["reports"]), tally(team) or "none"), ""]
     out += ["- Quota: %s" % tidy(quota_line(window, team["now"])) for window in team["quota"]]
     out += ["- Cost: %s, %s tokens (input side + output; a cache read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])),
-            "- Largest waste: %s" % waste_line(team)]
+            "- Largest waste: %s" % waste_line(team), "- Context: %s" % context_line(team)]
+    out += ["- %s: %s" % (label[0].upper() + label[1:], text) for label, text in milestone_header(team)]
     if team["reports"]:
-        out += ["", "| Session | Verdict | Tokens | Calls | Ctx | Evidence |", "|:--|:--|--:|--:|--:|:--|"]
+        out += ["", "| Session | Verdict | Tokens | Calls | Ctx | PRs opened | PRs merged | Commits | Milestones |",
+                "|:--|:--|--:|--:|--:|--:|--:|--:|:--|"]
     for report in team["reports"]:
-        out.append("| %s | **%s** | `%s` | `%s` | `%s`%s | %s |" % (
+        ctx = "`%s%s`" % (context_brief(report), "!" if report["over"] else "")
+        out.append("| %s | **%s** | `%s` | `%s` | %s | `%s` | `%s` | `%s` | %s |" % (
             tidy(report["name"]).replace("|", "\\|"), report["verdict"].upper(), volume(report["cost"]["tokens"]),
-            "{:,}".format(report["cost"]["calls"]), context_brief(report), " **over**" if report["over"] else "",
-            evidence_brief(report, "`%d`")))
+            "{:,}".format(report["cost"]["calls"]), "**%s**" % ctx if report["over"] else ctx, opened_cell(report),
+            report["merged"], commits_cell(report), milestone_brief(report, "`%d`").replace("|", "\\|")))
     for report in team["reports"]:
         label, said = said_line(report)
         out += ["", "## %s: %s" % (tag(report), tidy(report["name"])), "",
@@ -868,7 +1176,8 @@ def as_markdown(team):
             out.append("- Needs you: %s" % tidy(report["needs"]))
         if report["row"]["link"]:
             out.append("- Link: <%s>" % report["row"]["link"])
-        out += ["- Evidence: %s" % evidence_line(report), "- PRs: %s" % ("%d linked" % len(report["prs"]) if report["prs"] else "none linked")]
+        out += ["- Delivered: %s" % delivered_line(report), "- Activity: %s" % activity_line(report),
+                "- PRs: %s" % ("%d linked" % len(report["prs"]) if report["prs"] else "none linked")]
         for pr in reversed(report["prs"]):
             name = "%s#%d" % (pr["repository"], pr["number"])
             out.append("  - %s%s%s" % ("[%s](%s)" % (name, pr["url"]) if pr["url"] else name,
@@ -891,9 +1200,11 @@ def as_digest(team):
     notification and the attention file."""
     quota = ", ".join("%s %s %s" % (window["name"], percent(window["used"]), QUOTA_MARK[window["state"]])
                       for window in team["quota"])
-    return "team report %s, last %gh: %s, %s, %s tokens; %s%s" % (
+    over = sum(1 for report in team["reports"] if report["over"])
+    return "team report %s, last %gh: %s, %s, %s tokens; %s%s%s" % (
         day(team), team["hours"], some(len(team["reports"]), "session"), some(team["calls"], "call"),
-        volume(team["tokens"]), tally(team) or "no session", "; quota " + quota if quota else "")
+        volume(team["tokens"]), tally(team) or "no session", "; context %s" % context_line(team) if over else "",
+        "; quota " + quota if quota else "")
 
 
 # ---------- the Discord message ----------
@@ -915,9 +1226,10 @@ def summary_embed(team):
         line = re.sub(r"(\d+(?:\.\d+)?%)", r"**\1**", tidy(quota_line(window, team["now"])), count=1)
         lines.append(re.sub(r" (ok|FAST|CRITICAL|STALE)$", r" **\1**", line))
     counts = collections.Counter(report["verdict"] for report in reports)
-    over = sum(1 for report in reports if report["over"])
-    lines.append(" \u00b7 ".join(["**%d** %s" % (counts[v], v) for v in VERDICTS if counts[v]]
-                                 + (["**%d** over budget" % over] if over else [])) or "no session")
+    lines.append(" \u00b7 ".join(["**%d** %s" % (counts[v], v) for v in VERDICTS if counts[v]]) or "no session")
+    if reports:
+        lines.append("context: " + re.sub(r"^(\d+)", r"**\1**", context_line(team)))
+    lines += ["%s: %s" % (label, re.sub(r"(NOT SUPPLIED|\d+)", r"**\1**", text)) for label, text in milestone_header(team)]
     states = set(window["state"] for window in team["quota"])
     tones = set(tone(report) for report in reports)
     if "critical" in states or "red" in tones:
@@ -931,19 +1243,22 @@ def summary_embed(team):
             "fields": [embed_field("Sessions", "**%d**" % len(reports)),
                        embed_field("Calls", "**%s**" % "{:,}".format(team["calls"])),
                        embed_field("Tokens", "**%s**" % volume(team["tokens"])),
-                       embed_field("Waste", "**%s**" % volume(waste) if waste else "none")]}
+                       embed_field("Waste", "**%s** \u00b7 %s" % (volume(waste), share(waste, team["tokens"]))
+                                   if waste else "none")]}
 
 
 def session_embed(report):
     did, cost = report["did"], report["cost"]
     about = report["goal"][0] if report["goal"] else report["recap"] or report["last"] or "(no goal stated)"
-    context = "**%s**" % context_brief(report)
+    context = "**%s%s**" % (context_brief(report), "!" if report["over"] else "")
     if did.peak and did.peak != report["context"]:
         context += " \u00b7 peak %s" % volume(did.peak)
-    fields = [embed_field("Verdict", "**%s**" % report["verdict"].upper() + (" \u00b7 **OVER BUDGET**" if report["over"] else "")),
+    fields = [embed_field("Verdict", "**%s**" % report["verdict"].upper()),
               embed_field("Tokens", "**%s** \u00b7 %s" % (volume(cost["tokens"]), some(cost["calls"], "call"))),
               embed_field("Context", context),
-              embed_field("Evidence", evidence_brief(report, "**%d**"))]
+              embed_field("PRs", "**%s** opened \u00b7 **%d** merged" % (opened_cell(report), report["merged"])),
+              embed_field("Commits", "**%s**" % commits_cell(report)),
+              embed_field("Milestones", milestone_brief(report, "**%d**").replace("NOT SUPPLIED", "**NOT SUPPLIED**"))]
     if report["needs"]:
         fields.append(embed_field("Needs you", cut(report["needs"], EMBED_NEEDS), False))
     embed = {"title": cut(report["name"], EMBED_TITLE), "description": cut(about, EMBED_ABOUT),
@@ -960,7 +1275,7 @@ def last_embed(folded, quiet, room):
         title = "%d more" % len(folded) + (" \u00b7 %d quiet" % len(quiet) if quiet else "")
     else:
         title = "Quiet \u00b7 %d" % len(quiet)
-    lines = ["%s: **%s**" % (cut(report["name"], EMBED_LABEL), tag(report).replace(" + ", " \u00b7 ")) for report in folded]
+    lines = ["%s: **%s**" % (cut(report["name"], EMBED_LABEL), tag(report)) for report in folded]
     lines += [cut(report["name"], EMBED_LABEL) + (": quiet" if folded else "") for report in quiet]
     more = "and %d more in the full report"
     room = min(EMBED_TEXT, room - len(title)) - len(more)
@@ -983,7 +1298,7 @@ def as_embeds(team):
     quiet = [report for report in team["reports"] if report["verdict"] == "quiet"]
     busy = [report for report in team["reports"] if report["verdict"] != "quiet"]
     busy.sort(key=lambda r: (EMBED_ORDER.index(r["verdict"]) if r["verdict"] in EMBED_ORDER
-                             else len(EMBED_ORDER) + (0 if r["over"] else 1 if r["verdict"] == "on track" else 2),
+                             else len(EMBED_ORDER) + (0 if r["verdict"] == "on track" else 1),
                              -r["cost"]["tokens"], r["name"]))
     embeds = [summary_embed(team)]
     cards = [session_embed(report) for report in busy]
@@ -1040,6 +1355,8 @@ def send(team):
 
 
 def main():
+    if sys.argv[1:2] == ["milestones"]:
+        return milestones_main(sys.argv[2:])
     parser = Parser(prog="team-report.sh", allow_abbrev=False,
                     description="For each agent session: its goal, what it has to show, what it cost, and a verdict.")
     parser.add_argument("--hours", type=float, default=24.0, metavar="N", help="the window, back from now (default 24)")

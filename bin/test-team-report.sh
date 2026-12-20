@@ -29,6 +29,7 @@ unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCR
   BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT \
   REPORT_STALE_MIN REPORT_IDLE_WAKES REPORT_IDLE_SHARE REPORT_SPIN_CALLS REPORT_SHORT_REPLY REPORT_TAIL_MB \
   REPORT_WRITE_TOOLS REPORT_CHANGE_COMMANDS TEAM_REPORT_NOTIFY TEAM_REPORT_NOW \
+  REPORT_NO_OUTPUT_TOKENS REPORT_MILESTONES REPORT_MILESTONES_TIMEOUT \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
   SCARCE_RUN_CONF SCARCE_LEDGER SCARCE_STREAK_LIMIT SCARCE_REPLAN_LIMIT SCARCE_ACCEPT_PASSES \
   GH CLAUDE_CONFIG_DIR FAKE_GH_FAIL
@@ -459,12 +460,13 @@ report
 is "exit 0" "$RC" 0
 is "nothing on stderr" "$ERR" ""
 has "time, window and the live sessions" "$OUT" "TEAM REPORT   2026-01-12 12:00 UTC   last 24h   11 session(s)"
-has "counts by verdict" "$OUT" "verdicts  2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet;"
+has "counts by verdict" "$OUT" "verdicts  2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet"
+has "the budget is a header line, not a verdict" "$OUT" "context   1 of 11 sessions over 150k"
 has "total calls and volume" "$OUT" "cost      64 calls, 7.1M tokens (input side + output; a cache read counts in full)"
-has "the largest waste is named" "$OUT" "waste     beta · nightly check: 5.1M tokens in 8 wakes that changed nothing"
+has "the largest waste is named" "$OUT" "waste     beta · nightly check: 5.1M tokens (71.6 % of the window) in 8 scheduled wakes that"
 if [ "$(row 'WAITING ON YOU   alpha · login form')" -lt "$(row 'STALE   beta · long job')" ] \
-  && [ "$(row 'STALE   beta · long job')" -lt "$(row 'IDLE-BURN + OVER BUDGET   beta · nightly check')" ] \
-  && [ "$(row 'IDLE-BURN + OVER BUDGET   beta · nightly check')" -lt "$(row 'SPINNING   beta · log reader')" ] \
+  && [ "$(row 'STALE   beta · long job')" -lt "$(row 'IDLE-BURN   beta · nightly check')" ] \
+  && [ "$(row 'IDLE-BURN   beta · nightly check')" -lt "$(row 'SPINNING   beta · log reader')" ] \
   && [ "$(row 'SPINNING   beta · log reader')" -lt "$(row 'ON TRACK   alpha · report writer')" ] \
   && [ "$(row 'ON TRACK   alpha · report writer')" -lt "$(row 'ACTIVE   beta · batch job')" ] \
   && [ "$(row 'ACTIVE   beta · batch job')" -lt "$(row 'QUIET   beta · docs tidy')" ]; then
@@ -474,7 +476,7 @@ if [ "$(row 'ACTIVE   beta · batch job')" -lt "$(row 'ACTIVE   beta · sheet re
   && [ "$(row 'SPINNING   beta · log reader')" -lt "$(row 'SPINNING   alpha · bench runner')" ]; then
   ok "within a verdict, the larger volume first"; else bad "order by volume" "$OUT"; fi
 is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
-has "a long field wraps under its label" "$OUT" "            subagents: 0 live, 0 pending"
+has "a long field wraps under its label" "$OUT" "            changed nothing"
 hasnt "a registry entry whose process is gone is not listed" "$OUT" "Typo fixer"
 hasnt "nor a transcript with no registry entry" "$OUT" "Gone without a trace"
 
@@ -491,12 +493,15 @@ is "no link line for a session with no page" "$(printf '%s\n' "$OUT" | grep -c '
 has "a merged PR, by one gh call" "$B" "PRs       #7 merged"
 has "streamed copies of one call count once, with the largest usage" "$B" "cost      3 calls, 123k tokens; context 40k now, 40k peak; no wakes"
 has "evidence: the worktree's launch, the write, the turn, the human's messages" "$B" \
-  "evidence  commits: 1; runs: 2 passed, 1 failed; 1 call that writes; 1 turn; 2 messages from you; subagents: 0 live, 0 pending"
+  "activity  runs: 2 passed, 1 failed; 1 call that writes; 1 turn; 2 messages from you; subagents: 0 live, 0 pending"
+has "delivered: PRs opened and merged in the window, commits, milestones" "$B" \
+  "delivered PRs 0 opened, 1 merged; commits 1; milestones: (no counter for this project)"
 B=$(block "schema review")
 has "a recap that names an action for the human" "$B" "why       for 1h00m; its recap names an action for you"
 hasnt "\"Needs you: nothing\" is not a need" "$B" "needs you"
 has "a folder that is no repository" "$B" "state     interactive, idle 1h05m, up 2h30m, last write 1h00m ago; beta -"
-has "no ledger, no runs" "$B" "evidence  commits: ?; 0 calls that write; 1 turn; 1 message from you; subagents: 0 live, 0 pending"
+has "no ledger, no runs" "$B" "activity  0 calls that write; 1 turn; 1 message from you; subagents: 0 live, 0 pending"
+has "commits unknown outside a repository" "$B" "delivered PRs 0 opened, 0 merged; commits ?;"
 
 echo "team-report: stale, idle-burn, spinning"
 B=$(block "long job")
@@ -504,8 +509,9 @@ has "busy with no write for over an hour" "$B" "why       busy, but nothing writ
 has "a background session" "$B" "state     bg, busy 3h00m, up 3h01m, last write 2h00m ago"
 has "no goal: not stated, and no title to show" "$B" "goal      (not stated)"
 B=$(block "nightly check")
-has "idle-burn with its share and volume, and the budget flag" "$B" \
-  "why       8 of 8 wakes changed nothing and hold 100% of its calls (5.1M tokens); over budget: context 300k of 150k"
+has "idle-burn with its share and volume, and no budget flag" "$B" \
+  "why       8 of 8 wakes changed nothing and hold 100% of its calls (5.1M tokens)"
+hasnt "the budget is not in the verdict" "$B" "OVER BUDGET"
 has "no goal: not stated, then the title" "$B" "goal      (not stated) Queue watch"
 has "no recap: the start of the last message" "$B" "last said 29m ago: Nothing new."
 has "scheduled prompts are not the human" "$B" "0 messages from you"
@@ -528,7 +534,8 @@ has "what it has to show" "$B" "why       1 commit, 1 PR merged, 1 PR opened, 1 
 has "the goal from the human's first message" "$B" "goal      Write the weekly report [the human's Goal: line]"
 has "a recap older than the human's last message is shown, and asks nothing" "$B" "recap     5h00m ago: Made-up recap: the outline is done."
 has "human messages apart from injected lines, notices and other sessions" "$B" "3 messages from you; 2 notices"
-has "commits of its own in the window, runs, turns" "$B" "evidence  commits: 1; runs: 2 passed, 1 failed; 3 calls that write; 1 turn;"
+has "commits of its own in the window, runs, turns" "$B" "activity  runs: 2 passed, 1 failed; 3 calls that write; 1 turn;"
+has "its PRs opened and merged, one not checked" "$B" "delivered PRs 1 opened, 1 merged (1 not checked); commits 1;"
 has "calls that write: a tool that writes, a commit, a subagent's edit; a git log is none" "$B" "; 3 calls that write;"
 hasnt "a launch that names another session is not its own" "$B" "3 failed"
 has "live subagents and pending background agents" "$B" "subagents: 1 live, 2 pending"
@@ -644,11 +651,11 @@ echo "team-report: markdown"
 report --format markdown
 is "markdown exits 0" "$RC" 0
 has "a title" "$(printf '%s\n' "$OUT" | head -1)" "# Team report, 2026-01-12 12:00 UTC"
-has "a table: its header" "$OUT" "| Session | Verdict | Tokens | Calls | Ctx | Evidence |"
-has "numbers to the right" "$OUT" "|:--|:--|--:|--:|--:|:--|"
+has "a table: its header" "$OUT" "| Session | Verdict | Tokens | Calls | Ctx | PRs opened | PRs merged | Commits | Milestones |"
+has "numbers to the right" "$OUT" "|:--|:--|--:|--:|--:|--:|--:|--:|:--|"
 has "a row: the verdict in bold, the numbers as code" "$OUT" \
-  "| alpha · login form | **WAITING ON YOU** | \`123k\` | \`3\` | \`40k\` | \`1\` commit · \`1\` merged · \`2\` runs passed |"
-has "a context over the budget" "$OUT" "| beta · nightly check | **IDLE-BURN** | \`5.1M\` | \`17\` | \`300k\` **over** | nothing yet |"
+  "| alpha · login form | **WAITING ON YOU** | \`123k\` | \`3\` | \`40k\` | \`0\` | \`1\` | \`1\` | - |"
+has "a context over the budget" "$OUT" "| beta · nightly check | **IDLE-BURN** | \`5.1M\` | \`17\` | **\`300k!\`** | \`0\` | \`0\` | \`?\` | - |"
 is "a row per session" "$(printf '%s\n' "$OUT" | grep -c '^| .* | \*\*')" 11
 if [ "$(row '| Session |')" -lt "$(row '## WAITING ON YOU')" ]; then ok "the table comes before the sections"; else bad "markdown order" "$OUT"; fi
 has "the Remote Control page" "$OUT" "- Link: <https://claude.ai/code/session_MadeUp0001>"
@@ -662,22 +669,24 @@ has "the session id, for a look at its transcript" "$OUT" "(session wait0001)"
 echo "team-report: the table"
 report
 TABLE=$(printf '%s\n' "$OUT" | awk '/^SESSION / { on = 1 } on && /^$/ { exit } on')
+is "a two-word heading goes on two lines" "$(printf '%s\n' "$OUT" | grep -B1 '^SESSION ' | head -1 | tr -s ' ')" " PRS PRS"
 is "a header and a row per session" "$(printf '%s\n' "$TABLE" | wc -l | tr -d ' ')" 12
 is "the header" "$(printf '%s\n' "$TABLE" | sed -n 1p)" \
-  "SESSION                VERDICT          TOKENS   CALLS     CTX  EVIDENCE"
+  "SESSION                VERDICT         TOKENS   CALLS     CTX  OPENED  MERGED  COMMITS  MILESTONES"
 is "a row: label, verdict in upper case, numbers to the right, counts" "$(printf '%s\n' "$TABLE" | sed -n 2p)" \
-  "alpha · login form     WAITING ON YOU     123k       3     40k  1 commit · 1 merged · 2 runs passed"
+  "alpha · login form     WAITING ON YOU    123k       3     40k       0       1        1  -"
 is "a context over the budget has a mark" "$(printf '%s\n' "$TABLE" | grep 'nightly check')" \
-  "beta · nightly check   IDLE-BURN          5.1M      17   300k!  nothing yet"
+  "beta · nightly check   IDLE-BURN         5.1M      17   300k!       0       0        ?  -"
 is "the rows are in the report's order" "$(printf '%s\n' "$TABLE" | sed -n '8p;12p' | cut -c1-21 | tr '\n' '|')" \
   "alpha · report writer|beta · docs tidy     |"
 is "no row is wider than 100 columns" "$(printf '%s\n' "$TABLE" | wider 100)" 0
 hasnt "no colour when the output is not a terminal" "$OUT" "$(printf '\033')"
 run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-wide" BOARD_TRANSCRIPTS_DIR="$T/tr-wide" sh "$R" --config "$T/board.conf" --no-gh
 is "long labels: no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
-has "a long label is cut in the table" "$OUT" "beta · a long made-up title 0 a long made-up..  WAITING ON YOU"
+has "a long label goes on to a second line" "$OUT" "beta · a long made-up    WAITING ON YOU"
+has "and is cut only there" "$OUT" "title 0 a long made-u.."
 run TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh --all
-has "calls that write are counted when there is nothing else to show" "$OUT" "beta · Typo fixer            ON TRACK            82k       2     40k  1 write"
+has "calls that write make it on track, though it delivered nothing" "$OUT" "beta · Typo fixer        ON TRACK           82k       2     40k       0       0        ?  -"
 on_terminal TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh > "$T/tty.out"
 if grep -q "$(printf '\033\\[33mWAITING ON YOU\033\\[0m')" "$T/tty.out"; then ok "on a terminal the verdict is coloured"; else bad "colour" "no amber verdict"; fi
 on_terminal NO_COLOR=1 TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh > "$T/tty.out"
@@ -733,7 +742,7 @@ echo "team-report: digest"
 report --format digest
 is "digest exits 0" "$RC" 0
 is "the digest is one line: date, sessions, calls, tokens, verdicts" "$OUT" \
-  "team report Mon 2026-01-12, last 24h: 11 sessions, 64 calls, 7.1M tokens; 2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; 1 over budget"
+  "team report Mon 2026-01-12, last 24h: 11 sessions, 64 calls, 7.1M tokens; 2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; context 1 of 11 sessions over 150k"
 report --show-json; is "--show-json without the digest format is a usage error" "$RC" 4
 
 echo "team-report: the Discord message"
@@ -752,8 +761,9 @@ is "it parses, and has embeds and no mentions" "$(emb 'sorted(d)')" "['allowed_m
 is "nobody is pinged" "$(emb 'd["allowed_mentions"]')" "{'parse': []}"
 is "the summary's title" "$(emb 'E[0]["title"]')" "Team report · Mon 2026-01-12 · last 24h"
 is "its description: the counts, the numbers in bold" "$(emb 'E[0]["description"]')" \
-  "**2** waiting on you · **1** stale · **1** idle-burn · **2** spinning · **1** on track · **3** active · **1** quiet · **1** over budget"
-is "its fields" "$(emb 'fields(E[0])')" "{'Sessions': '**11**', 'Calls': '**64**', 'Tokens': '**7.1M**', 'Waste': '**5.1M**'}"
+  "**2** waiting on you · **1** stale · **1** idle-burn · **2** spinning · **1** on track · **3** active · **1** quiet
+context: **1** of 11 sessions over 150k"
+is "its fields" "$(emb 'fields(E[0])')" "{'Sessions': '**11**', 'Calls': '**64**', 'Tokens': '**7.1M**', 'Waste': '**5.1M** · 72.1 %'}"
 is "its fields sit side by side" "$(emb 'all(f["inline"] for f in E[0]["fields"])')" True
 is "red with a stale session" "$(emb 'E[0]["color"]')" "$RED"
 is "no kind and project in front" "$(emb '"[info]" in json.dumps(d)')" False
@@ -766,10 +776,11 @@ is "an id that is not one gives no link" "$(emb '[e.get("url") for e in E[2:]]')
 is "a session's description is its goal" "$(emb 'E[1]["description"]')" "Ship the login form"
 is "or its recap" "$(emb 'E[2]["description"]')" "Made-up recap: two schemas compared. Next: your call on which one to keep."
 is "its fields" "$(emb 'fields(E[1])')" \
-  "{'Verdict': '**WAITING ON YOU**', 'Tokens': '**123k** · 3 calls', 'Context': '**40k**', 'Evidence': '**1** commit · **1** merged · **2** runs passed', 'Needs you': 'approve the migration before the next deploy.'}"
-is "Needs you has a line of its own" "$(emb '[f["inline"] for f in E[1]["fields"]]')" "[True, True, True, True, False]"
-is "over budget beside the verdict" "$(emb 'fields(E[6])["Verdict"]')" "**IDLE-BURN** · **OVER BUDGET**"
-is "nothing to show" "$(emb 'fields(E[6])["Evidence"]')" "nothing yet"
+  "{'Verdict': '**WAITING ON YOU**', 'Tokens': '**123k** · 3 calls', 'Context': '**40k**', 'PRs': '**0** opened · **1** merged', 'Commits': '**1**', 'Milestones': '-', 'Needs you': 'approve the migration before the next deploy.'}"
+is "Needs you has a line of its own" "$(emb '[f["inline"] for f in E[1]["fields"]]')" "[True, True, True, True, True, True, False]"
+is "the verdict alone" "$(emb 'fields(E[6])["Verdict"]')" "**IDLE-BURN**"
+is "a context over the budget has a mark" "$(emb 'fields(E[6])["Context"]')" "**300k!**"
+is "nothing delivered" "$(emb 'fields(E[6])["PRs"] + " " + fields(E[6])["Commits"]')" "**0** opened · **0** merged **?**"
 is "the peak when it differs" "$(emb 'fields(E[7])["Context"]')" "**60k** · peak 120k"
 is "no Needs you field when nothing is asked" "$(emb '"Needs you" in fields(E[7])')" False
 is "the last embed: who got no embed, with the verdict, then the quiet" "$(emb 'E[-1]["description"].split("\n")')" \
@@ -855,7 +866,7 @@ quota_log() {
     { printf "%d\t%s\t%s\t%s\t%s\n", now - $1, pct($2), at($3), pct($4), at($5) }' >> "$log"
 }
 WEEK="week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset"
-COUNTS="2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; 1 over budget"
+COUNTS="2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; context 1 of 11 sessions over 150k"
 quota_log "$T/state/agent-harness/quota-log.tsv" "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
 report
 is "text: the board's line under the title, from the log at its default path" "$(printf '%s\n' "$OUT" | sed -n 2p)" "QUOTA $WEEK  FAST"
@@ -971,6 +982,124 @@ has "six entries, five sessions" "$(printf '%s\n' "$OUT" | head -1)" "5 session(
 run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
   REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
 has "the board resolves them the same way" "$OUT" "was movd0010"
+
+# ---- milestones: what each project counts ----
+echo "team-report: milestones"
+TAB=$(printf '\t')
+# A worktree key, a branch key and a project row for alpha's sessions.
+cat > "$T/bin/count-alpha.sh" <<EOF
+printf 'feature/login\tcaught\t2\ta1,a2\n'
+printf '%s\tcheckpoints passed\t1\n' "$T/alpha-side"
+printf '*\tcaught\t5\n'
+EOF
+run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-alpha.sh" \
+  sh "$R" --config "$T/board.conf" --no-gh
+is "a counter: exit 0" "$RC" 0
+has "a branch key: the sessions on that branch, with its items" "$(block "login form")" "milestones: 2 caught (a1, a2)"
+has "a worktree key: the session in that worktree" "$(block "bench runner")" "milestones: 1 checkpoints passed"
+has "a * row: the project's, in the header" "$OUT" "  Project milestones: alpha: 5 caught"
+has "the table's last column" "$OUT" "alpha · login form     WAITING ON YOU    123k       3     40k    0+1?       0        1  2 caught"
+show run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-alpha.sh" \
+  sh "$R" --config "$T/board.conf" --no-gh
+is "the card's Milestones field" "$(emb 'fields(E[1])["Milestones"]')" "**2** caught"
+has "the summary's project line" "$(emb 'E[0]["description"]')" "Project milestones: alpha: **5** caught"
+run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" REPORT_MILESTONES="alpha${TAB}exit 3" sh "$R" --config "$T/board.conf" --no-gh
+is "a failing counter is no failed report" "$RC" 0
+has "it is named once in the header" "$OUT" "  milestones: unavailable (alpha: exit 3)"
+is "once" "$(printf '%s\n' "$OUT" | grep -c 'unavailable (alpha')" 1
+has "and the sessions say so" "$(block "login form")" "milestones: unavailable"
+run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" REPORT_MILESTONES="alpha${TAB}sleep 5" REPORT_MILESTONES_TIMEOUT=1 \
+  sh "$R" --config "$T/board.conf" --no-gh
+has "a slow counter is cut off" "$OUT" "milestones: unavailable (alpha: no answer in 1s)"
+run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" sh "$R" --config "$T/board.conf" --no-gh
+has "a configured project with sessions and no counter: NOT SUPPLIED" "$OUT" "  milestones: NOT SUPPLIED (alpha)"
+has "in its sessions' rows" "$(printf '%s\n' "$OUT" | grep '^alpha · login form ')" "NOT SUPPLIED"
+show run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" sh "$R" --config "$T/board.conf" --no-gh
+is "and on their cards" "$(emb 'fields(E[1])["Milestones"]')" "**NOT SUPPLIED**"
+
+# A session that names its milestone, one that spent tokens on nothing, and the counter of beta.
+python3 - "$T" "$NOW" <<'EOF'
+import json, os, sys, time
+T, NOW = sys.argv[1], int(sys.argv[2])
+folder = os.path.join(T, "tr-ms", "-p-beta")
+os.makedirs(folder, exist_ok=True)
+stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+
+
+def transcript(session, prompt, tokens):
+    lines = [{"type": "user", "timestamp": stamp(600), "cwd": T + "/beta", "message": {"role": "user", "content": prompt},
+              "origin": {"kind": "human"}, "turnOrigin": "human"}] if prompt else []
+    lines.append({"type": "assistant", "timestamp": stamp(500), "cwd": T + "/beta",
+                  "message": {"id": "m" + session, "role": "assistant", "stop_reason": "end_turn",
+                              "content": [{"type": "text", "text": "Made up."}],
+                              "usage": {"input_tokens": tokens, "output_tokens": 10}}})
+    with open(os.path.join(folder, session + ".jsonl"), "w") as f:
+        f.write("".join(json.dumps(line) + "\n" for line in lines))
+    os.utime(os.path.join(folder, session + ".jsonl"), (NOW - 500, NOW - 500))
+
+
+transcript("msaa0001-aaaa", "Goal: catch the made-up five\nMilestone: caught", 1000)
+transcript("msbb0002-bbbb", None, 900000)
+# the ledger a made-up program wrote: epoch, key, label, item
+with open(os.path.join(T, "beta", "ledger.tsv"), "w") as f:
+    for ago, key, label, item in ((3600, "msaa0001", "badges", "b1"), (60000, "msaa0001", "badges", "b2"),
+                                  (200000, "*", "caught", "c1"), (300000, "*", "caught", "c2"), (100, "*", "caught", "c3")):
+        f.write("%d\t%s\t%s\t%s\n" % (NOW - ago, key, label, item))
+EOF
+mkdir -p "$T/sessions-ms"
+for s in msaa0001-aaaa msbb0002-bbbb; do
+  printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "kind": "interactive", "status": "idle", "statusUpdatedAt": %s}\n' \
+    "$$" "$s" "$T/beta" "$(( (NOW - 500) * 1000 ))" > "$T/sessions-ms/$s.json"
+done
+# good: counts the ledger's lines in the window, by key and label, with their items
+cat > "$T/bin/count-good.sh" <<'EOF'
+awk -F '\t' -v s="$REPORT_SINCE_EPOCH" -v u="$REPORT_UNTIL_EPOCH" '$1 >= s && $1 < u {
+  k = $2 "\t" $3; n[k]++; d[k] = d[k] (d[k] == "" ? "" : ",") $4 }
+  END { for (k in n) print k "\t" n[k] "\t" d[k] }' "$REPORT_PROJECT_DIR/ledger.tsv"
+EOF
+printf 'wc -l < "$REPORT_PROJECT_DIR/ledger.tsv" | tr -d " " | sed "s/^/*\tcaught\t/"\n' > "$T/bin/count-total.sh"
+printf 'printf "*\\tcaught\\t%%s\\n" "$(od -An -N4 -tu4 /dev/urandom | tr -d " ")"\n' > "$T/bin/count-random.sh"
+printf 'printf "*\\tcaught\\tmany\\n"\n' > "$T/bin/count-words.sh"
+printf 'printf "*\\tcaught\\t2\\tc1\\n"\n' > "$T/bin/count-items.sh"
+ms() { run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/beta" BOARD_SESSIONS_DIR="$T/sessions-ms" BOARD_TRANSCRIPTS_DIR="$T/tr-ms" \
+  REPORT_NO_OUTPUT_TOKENS=500000 "$@"; }
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" --config "$T/board.conf" --no-gh
+B=$(block "msaa0001")
+has "its own Milestone: label first, though it did not move" "$B" "milestones: 0 caught · 2 badges (b1, b2)"
+has "and the verdict note says so" "$B" "why       2 milestones; its milestone “caught” did not move"
+has "tokens, no PR, commit or milestone, no message from the human: NO OUTPUT" "$OUT" "NO OUTPUT   beta · msbb0002"
+has "with its reason" "$(block "msbb0002")" "why       900k tokens in the window and no PR, commit or milestone, and no message from you"
+has "the project's count over the window" "$OUT" "Project milestones: beta: 1 caught"
+show ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" --config "$T/board.conf" --no-gh
+is "no output is amber" "$(emb '[e["color"] for e in E[1:] if e["title"].endswith("msbb0002")]')" "[$AMBER]"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" REPORT_NO_OUTPUT_TOKENS=1000000 sh "$R" --config "$T/board.conf" --no-gh
+hasnt "under REPORT_NO_OUTPUT_TOKENS it is not" "$OUT" "NO OUTPUT"
+
+echo "team-report: milestones --check"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" milestones --check --config "$T/board.conf"
+is "a counter that keeps every rule: exit 0" "$RC" 0
+for rule in runs parses repeatable additive detail "empty window"; do
+  has "it passes: $rule" "$OUT" "  PASS  $rule"
+done
+has "and a week by day for a human's eye" "$OUT" "last 7 days (local)"
+has "a label per line, a day per column" "$(printf '%s\n' "$OUT" | grep '^    caught ')" "1"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-total.sh" sh "$R" milestones --check beta --config "$T/board.conf"
+is "a total that ignores the window: exit 1" "$RC" 1
+has "it is not additive" "$OUT" "  FAIL  additive      * caught: 5 over the window, 5 + 5 over its halves"
+has "and counts in an empty window" "$OUT" "  FAIL  empty window"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-random.sh" sh "$R" milestones --check --config "$T/board.conf"
+has "two runs that differ" "$OUT" "  FAIL  repeatable"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-words.sh" sh "$R" milestones --check --config "$T/board.conf"
+has "a count that is no number" "$OUT" "  FAIL  parses        line 1: * caught many"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-items.sh" sh "$R" milestones --check --config "$T/board.conf"
+has "items that are not as many as the count" "$OUT" "  FAIL  detail        * caught: count 2, 1 items"
+ms REPORT_MILESTONES="beta${TAB}exit 3" sh "$R" milestones --check --config "$T/board.conf"
+is "a counter that fails: exit 1" "$RC" 1
+has "it fails to run" "$OUT" "  FAIL  runs          exit 3"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" milestones --check gamma --config "$T/board.conf"
+is "a project with no counter: usage error" "$RC" 4
+ms sh "$R" milestones --config "$T/board.conf"
+is "milestones without --check: usage error" "$RC" 4
 
 echo "team-report: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
