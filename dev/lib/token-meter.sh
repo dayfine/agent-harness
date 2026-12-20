@@ -881,12 +881,16 @@ def quota_windows(rows):
     windows, w_ = [], None
     for prev, row in zip([None] + rows, rows):
         if w_ is None or abs(row[2] - w_["resets"]) > QUOTA_SAME_RESET:
-            w_ = {"resets": row[2], "points": 0.0, "outside": 0.0, "covered": 0.0, "sum": Sum()}
+            w_ = {"resets": row[2], "high": row[1], "points": 0.0, "outside": 0.0, "covered": 0.0,
+                  "sum": Sum()}
             windows.append(w_)
             continue
-        (t0, p0, _), (t1, p1, _) = prev, row
-        if p1 < p0:
-            continue  # the percentage fell: no reading to take from this span
+        # Several sessions write the log, each with the reading of its own last call, so a
+        # session that has not called for a while writes an old, lower number. Inside one
+        # window the percentage only rises: a row below the highest seen so far is stale.
+        t0, t1 = prev[0], row[0]
+        p0 = w_["high"]
+        p1 = w_["high"] = max(w_["high"], row[1])
         if t1 - t0 > QUOTA_GAP:
             w_["outside"] += p1 - p0
             continue
@@ -917,7 +921,8 @@ elif quota_log:
       % plural(quota_rows, "row", "rows"))
     w("")
     w("A window is the run of rows that share a reset time. In it, two rows next to each other, at most "
-      "%d minutes apart, whose percentage did not fall make a counted span: the points it gained are set "
+      "%d minutes apart, make a counted span (a row below the highest reading of its window is a stale one from "
+      "an idle session and counts as that highest reading): the points it gained are set "
       "against the calls made in it. Wider gaps are left out, since use from another machine or app may "
       "fall there. **Price-weighted** tokens count each token by its list price relative to a fresh input "
       "token of its own model, because raw tokens mix cached reads with output. A **full window** is the "

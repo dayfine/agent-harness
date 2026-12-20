@@ -328,8 +328,10 @@ quota 2026-01-12T11:58 10 "$F" 46 "$A"
 quota 2026-01-12T12:02 11 "$F" "" ""
 quota 2026-01-12T12:10 13 "$F" 48 "$A"
 # The 7-day window reset: window B. Counted: 08:55-09:05 (+2, m8: 402.0k,
-# 0.50) and 09:55-10:05 (+0.5, m9: 11.0k, 0.06). The percentage fell at 09:10
-# (no reading), then a 45-minute gap. The last row is after the report window.
+# 0.50), 09:05-09:10 (+0) and 09:55-10:05 (+0, m9: 11.0k, 0.06). The rows
+# from 09:10 on read below the 3 already seen: stale readings of a session
+# that has not called since, so the window stays at 3. A 45-minute gap is
+# left out. The last row is after the report window.
 # Price-weighted: USD over the model's input price, so A 0.054/10 + 0.25/10
 # + 0.007/1 + 0.008/1 per million = 45.4k and B 0.56/10 = 56.0k. A full
 # window is the per-point figure x 100: A 258.0k / 5 x 100 = 5.16M.
@@ -345,12 +347,12 @@ has "quota section says all projects" "$out" "counts the calls of all projects i
 has "the project's own totals keep the project filter" "$out" "| calls | 9 |"
 has "window A: all-projects volume despite --project, gaps left out" "$out" \
   "| 2026-01-13T00:00:00Z | 42 min | 5.0 | 258.0k | 45.4k | \$0.319 | 51.6k | \$0.064 | 5.16M | 908.0k | \$6.38 |  |"
-has "window B: after the reset, a fall is no reading; under 5 points" "$out" \
-  "| 2026-01-20T00:00:00Z | 20 min | 2.5 | 413.0k | 56.0k | \$0.560 | 165.2k | \$0.224 | 16.52M | 2.24M | \$22.40 | under 5 points: rough |"
+has "window B: a lower reading is a stale one from an idle session; under 5 points" "$out" \
+  "| 2026-01-20T00:00:00Z | 25 min | 2.0 | 413.0k | 56.0k | \$0.560 | 206.5k | \$0.280 | 20.65M | 2.80M | \$28.00 | under 5 points: rough |"
 has "both windows together" "$out" \
-  "| all 2 windows | 1.0 h | 7.5 | 671.0k | 101.4k | \$0.879 | 89.5k | \$0.117 | 8.95M | 1.35M | \$11.72 |  |"
-has "implied size of the 7-day window" "$out" "**A full 7-day window is about 8.95M tokens (1.35M price-weighted), \$11.72 at list price**, implied by the 7.5 points gained in counted spans."
-has "7-day coverage and the gaps" "$out" "Counted spans cover 1.0 h, 0.3 % of the length of 2 windows; the percentage rose another 3.0 points in the gaps left out."
+  "| all 2 windows | 1.1 h | 7.0 | 671.0k | 101.4k | \$0.879 | 95.9k | \$0.126 | 9.59M | 1.45M | \$12.56 |  |"
+has "implied size of the 7-day window" "$out" "**A full 7-day window is about 9.59M tokens (1.45M price-weighted), \$12.56 at list price**, implied by the 7.0 points gained in counted spans."
+has "7-day coverage and the gaps" "$out" "Counted spans cover 1.1 h, 0.3 % of the length of 2 windows; the percentage rose another 3.0 points in the gaps left out."
 has "5-hour window, a row with empty 7-day fields still counts" "$out" \
   "| 2026-01-12T15:00:00Z | 12 min | 3.0 | 52.0k | 15.0k | \$0.015 | 17.3k | \$0.005 | 1.73M | 500.0k | \$0.500 | under 5 points: rough |"
 has "5-hour warning under 5 points" "$out" "**A full 5-hour window is about 1.73M tokens (500.0k price-weighted), \$0.500 at list price**, implied by the 3.0 points gained in counted spans. WARNING: fewer than 5 points were observed"
