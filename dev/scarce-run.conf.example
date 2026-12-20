@@ -1,0 +1,52 @@
+# harness: template
+# scarce-run.conf — settings for dev/lib/scarce-run.sh (ledger, gate, watched
+# run) and dev/lib/scarce-run-hook.sh (the hook that refuses the raw command).
+# Copy this file to dev/scarce-run.conf and edit it. Rules:
+# .agents/rules/scarce-runs.md.
+#
+# It is a shell file that both scripts source, the hook before every shell
+# command: keep it to assignments. What it sets wins over the environment, so
+# a limit set here cannot be loosened from a command line; write
+# KEY=${KEY:-value} for a key the environment may override. SCARCE_REPO_ROOT
+# holds the worktree's top folder when the file is read.
+
+# The ledger. Keep it outside every worktree: all worktrees share the device.
+# Default: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/<name>/scarce-runs.tsv
+# where <name> is the folder of the repository's main worktree.
+#SCARCE_LEDGER="$HOME/.local/state/agent-harness/my-project/scarce-runs.tsv"
+
+# Where `run` keeps each launch's raw output. Default: logs/ beside the ledger.
+#SCARCE_LOG_DIR="$HOME/.local/state/agent-harness/my-project/logs"
+
+# Limits. Every one is a starting value: tune it from what the ledger shows.
+SCARCE_STREAK_LIMIT=3   # fails in a row at the same step that stop a target
+SCARCE_REPLAN_LIMIT=1   # re-plans a target may use before its next stop parks it
+SCARCE_ACCEPT_PASSES=3  # passes in a row that accept a target
+SCARCE_RATE_WINDOW=10   # trials in the pass-rate window
+SCARCE_RATE_FLOOR=80    # percent; an accepted target under it is reported as reopened
+SCARCE_RUN_TIMEOUT=0    # seconds before `run` stops the command; 0 is no limit
+
+# Optional: the command that turns a finished launch into trials. It runs
+# after the wrapped command exits, in the same folder, with these set:
+#   SCARCE_RUN_ID  SCARCE_TARGETS (space-separated)  SCARCE_EXIT  SCARCE_LOG
+#   SCARCE_STARTED_EPOCH  SCARCE_ENDED_EPOCH
+# and prints one line per trial, tab-separated:
+#   target <TAB> pass|fail|aborted <TAB> failing step <TAB> graded number <TAB> reason
+# for example
+#   checkpoint-07 <TAB> fail <TAB> open-door <TAB> 0.6 <TAB> stopped two steps short
+# The step is what the streak rule compares, so make it a stable name, not a
+# message with numbers in it. Without this command (or when it prints nothing)
+# each declared target gets one trial from the exit code.
+#SCARCE_RESULT_CMD="sh $SCARCE_REPO_ROOT/dev/scripts/bench-results.sh"
+
+# The raw commands the hook refuses outside scarce-run.sh: one extended regex
+# (grep -E) per line. Each is matched against one shell segment of the command
+# with leading blanks, shell words (if, do, time, nohup, env, sudo, ...) and
+# VAR=value assignments removed. Anchor with ^ so that only the command word
+# matches, not a grep for it or a commit message that names it. A command that
+# is started behind another word (`timeout 600 ...`, a container exec) needs
+# its own pattern for that form. Empty: the hook allows everything.
+SCARCE_RAW_PATTERNS='
+# ^(\./)?tools/bench-run( |$)
+# ^make +device-test( |$)
+'
