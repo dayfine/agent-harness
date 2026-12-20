@@ -26,10 +26,13 @@
 #         settings   setting, int_setting, usage_error, Parser, project_roots, session_dirs
 #         text       clean, columns, clip, cell, age, parse_time, since
 #         commands   run, git, read_tsv
-#         ledger     main_worktree, scarce_conf, ledger_path: where dev/lib/scarce-run.sh keeps
-#                    a project's config and ledger
+#         ledger     main_worktree, scarce_conf, scarce_settings, ledger_path: where
+#                    dev/lib/scarce-run.sh keeps a project's config and ledger
 #         sessions   live_registry, session_files, session_row, subagent_row, running_sessions:
-#                    the live registry and the last 256 KB of each transcript
+#                    the live registry and the last 256 KB of each transcript; toplevel,
+#                    repo_name: the project a session works in;
+#                    window_start, entries_from: the lines of a transcript written since a
+#                    moment, read from its end with a byte cap
 #
 # The board's variables (dev/status-board.conf.example says what each is for):
 #   BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
@@ -242,7 +245,7 @@ def read_tsv(path):
 
 
 # ---------- scarce-run ledger ----------
-# The next three functions are the only ones that know where dev/lib/scarce-run.sh keeps its
+# The functions of this block are the only ones that know where dev/lib/scarce-run.sh keeps its
 # config and ledger; keep them in step with that script (_load_conf). What it writes there is
 # read by each caller with read_tsv().
 
@@ -262,14 +265,28 @@ def scarce_conf(root):
     return next((place for place in places if os.path.isfile(place)), None)
 
 
-def ledger_path(root):
-    """A project's scarce-run ledger: SCARCE_LEDGER as its config sets it (the file wins over
-    the environment), else <state dir>/<main worktree's folder name>/scarce-runs.tsv."""
-    conf, ledger = scarce_conf(root), os.environ.get("SCARCE_LEDGER", "")
+PRINT_SETTINGS = r"""SCARCE_REPO_ROOT=$2; . "$1" >/dev/null 2>&1; shift 2
+for v in "$@"; do eval "printf '%s\\n' \"\${$v:-}\""; done"""
+
+
+def scarce_settings(root, names):
+    """{name: value} of variables as dev/lib/scarce-run.sh sees them in this project: what its
+    config file sets (the file wins over the environment), else the environment, else ""."""
+    conf, values = scarce_conf(root), dict((name, os.environ.get(name, "")) for name in names)
     if conf:
-        code, out, _ = run(["sh", "-c", 'SCARCE_REPO_ROOT=$2; . "$1" >/dev/null 2>&1; printf %s "${SCARCE_LEDGER:-}"',
-                            "sh", conf, root], cwd=root, timeout=5)
-        ledger = out.strip() if code == 0 else ledger
+        code, out, _ = run(["sh", "-c", PRINT_SETTINGS, "sh", conf, root] + list(names), cwd=root, timeout=5)
+        lines = out.split("\n")
+        if code == 0 and len(lines) > len(names):
+            values = dict((name, lines[i].strip()) for i, name in enumerate(names))
+    return values
+
+
+def ledger_path(root, ledger=None):
+    """A project's scarce-run ledger: SCARCE_LEDGER as scarce_settings() gives it (pass it as
+    ledger when it is already known), else <state dir>/<main worktree's folder
+    name>/scarce-runs.tsv."""
+    if ledger is None:
+        ledger = scarce_settings(root, ("SCARCE_LEDGER",))["SCARCE_LEDGER"]
     if ledger:
         return os.path.join(root, os.path.expanduser(ledger))
     return os.path.join(STATE_DIR, os.path.basename(main_worktree(root)), "scarce-runs.tsv")
@@ -279,7 +296,8 @@ def ledger_path(root):
 # Everything that reads Claude Code's session files is in this block and uses only the standard
 # library and git(). running_sessions() is the board's entry point and returns plain dicts; a
 # per-session report takes session_files(), live_registry() and session_row() for the same
-# rows. Neither format is documented: read every field as optional.
+# rows, and window_start() with entries_from() for what a session did since a moment. Neither
+# format is documented: read every field as optional.
 #   transcripts  <dir>/<project>/<session>.jsonl, and a session's subagents in
 #                <dir>/<project>/<session>/subagents/agent-<id>.jsonl (+ agent-<id>.meta.json)
 #   registry     <dir>/<pid>.json, one per running session: pid, sessionId, cwd, name, kind,
@@ -344,17 +362,21 @@ def transcript_facts(path):
     return facts
 
 
-_repo_names = {}
+_toplevels = {}
+
+
+def toplevel(cwd):
+    """The root of the git worktree a directory is in; None when it is in none, or is gone."""
+    if cwd not in _toplevels:
+        _toplevels[cwd] = git(cwd, "rev-parse", "--show-toplevel") if os.path.isdir(cwd) else None
+    return _toplevels[cwd]
 
 
 def repo_name(cwd):
     """The name of the git repo a directory is in, else the directory's own name."""
     if not cwd:
         return "?"
-    if cwd not in _repo_names:
-        top = git(cwd, "rev-parse", "--show-toplevel") if os.path.isdir(cwd) else None
-        _repo_names[cwd] = os.path.basename((top or cwd).rstrip("/")) or "?"
-    return _repo_names[cwd]
+    return os.path.basename((toplevel(cwd) or cwd).rstrip("/")) or "?"
 
 
 def process_alive(pid):
@@ -392,7 +414,7 @@ def live_registry(sessions_dir):
 
 def session_row(session_id, transcript, entry, now):
     """One session as the board shows it, from its transcript (path, mtime) and registry entry;
-    either may be None."""
+    either may be None. The last three fields are for the team report."""
     facts = transcript_facts(transcript[0]) if transcript else dict.fromkeys(WANTED)
     entry = entry or {}
     text = lambda value: value if isinstance(value, str) else ""
@@ -407,7 +429,9 @@ def session_row(session_id, transcript, entry, now):
            "status": text(entry.get("status")), "status_age": millis(entry.get("statusUpdatedAt")),
            "kind": text(entry.get("kind")), "pr": facts["pr"], "pending": facts["pending"] or 0,
            "recap": facts["recap"][0] if facts["recap"] else "",
-           "recap_age": now - facts["recap"][1] if facts["recap"] and facts["recap"][1] else None}
+           "recap_age": now - facts["recap"][1] if facts["recap"] and facts["recap"][1] else None,
+           "cwd": facts["cwd"] or text(entry.get("cwd")), "up": millis(entry.get("startedAt")),
+           "transcript_title": facts["custom_title"] or facts["ai_title"] or ""}
     row["stale"] = row["status"] == "busy" and row["age"] is not None and row["age"] > STALE_AFTER
     return row
 
@@ -480,5 +504,79 @@ def running_sessions(transcripts, sessions_dir, window, now):
     newest = lambda r: min([a for a in [r["age"]] + [s["age"] for s in r["subs"]] if a is not None] or [float("inf")])
     rows.sort(key=newest)
     return rows, registry is not None
+
+
+WINDOW_STEP = 1024 * 1024   # bytes read per step back through a transcript
+PROBE_LINE = 64 * 1024      # a longer line is not parsed only to learn its time
+TIMESTAMP = re.compile(rb'"timestamp":\s*"(\d{4}-\d\d-\d\dT[0-9:.]+(?:Z|[+-]\d\d:\d\d)?)"')
+
+
+def first_time(chunk):
+    """The time of the first line in a run of whole lines that carries one; None for none. A
+    short line is parsed, so that a time nested in its content is not taken for its own."""
+    for raw in chunk.split(b"\n"):
+        if b'"timestamp"' not in raw:
+            continue
+        if len(raw) <= PROBE_LINE:
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            when = parse_time(entry.get("timestamp")) if isinstance(entry, dict) else None
+        else:
+            found = TIMESTAMP.search(raw)
+            when = parse_time(found.group(1).decode("ascii")) if found else None
+        if when is not None:
+            return when
+    return None
+
+
+def window_start(path, start, cap):
+    """(offset, cut): where to begin reading a transcript for the lines written at or after
+    start (epoch seconds). The file is walked back from its end one step at a time until a step
+    begins before start, so only the window is read, however large the file. cut is True when
+    cap bytes were walked and the lines were still inside the window: the caller then sees less
+    than the whole window."""
+    with open(path, "rb") as f:
+        size = pos = f.seek(0, os.SEEK_END)
+        while pos > 0:
+            low = max(0, pos - WINDOW_STEP)
+            f.seek(low)
+            chunk = f.read(pos - low)
+            if low:
+                chunk = chunk[chunk.find(b"\n") + 1:] if b"\n" in chunk else b""
+            when = first_time(chunk)
+            if when is not None and when < start:
+                return low, False
+            if low and size - low >= cap:
+                return low, True
+            pos = low
+    return 0, False
+
+
+def entries_from(path, offset, start, wanted=None, unwanted=None):
+    """The parsed lines of a transcript from a byte offset on that were written at or after
+    start, oldest first, as (time, entry). A line with no timestamp takes the time of the line
+    before it (None before the first that has one). wanted and unwanted are compiled patterns
+    over the raw line: only a line that matches wanted and not unwanted is parsed, so a caller
+    pays for the record types it reads and not for megabytes of tool output."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        if offset:
+            f.readline()
+        when = None
+        for raw in f:
+            if (wanted is not None and not wanted.search(raw)) or (unwanted is not None and unwanted.search(raw)):
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            stamp = parse_time(entry.get("timestamp"))
+            when = stamp if stamp is not None else when
+            if when is None or when >= start:
+                yield when, entry
 PY
 }

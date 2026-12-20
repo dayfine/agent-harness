@@ -1,0 +1,633 @@
+#!/bin/sh
+# Tests for dev/lib/team-report.sh. Offline: a made-up session registry, made-up transcripts
+# and ledger, a fake gh and a fake notify.sh that record what they are given. HOME and the XDG
+# folders point into a temp dir, the clock is fixed and the zone is UTC, so every age is exact.
+# Run with: sh bin/test-team-report.sh
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+R="$SCRIPT_DIR/../dev/lib/team-report.sh"
+PASS=0
+FAIL=0
+
+for tool in python3 git; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "team-report: SKIP, $tool not installed"; exit 0; }
+done
+
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+
+ok() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
+bad() { echo "  FAIL: $1 -- $2"; FAIL=$((FAIL + 1)); }
+has() { if printf '%s\n' "$2" | grep -q -F -- "$3"; then ok "$1"; else bad "$1" "expected '$3' in: $2"; fi; }
+hasnt() { if printf '%s\n' "$2" | grep -q -F -- "$3"; then bad "$1" "unexpected '$3' in: $2"; else ok "$1"; fi; }
+is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"; fi; }
+
+unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
+  BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF \
+  REPORT_STALE_MIN REPORT_IDLE_WAKES REPORT_IDLE_SHARE REPORT_SPIN_CALLS REPORT_SHORT_REPLY REPORT_TAIL_MB \
+  REPORT_WRITE_TOOLS REPORT_CHANGE_COMMANDS TEAM_REPORT_NOTIFY TEAM_REPORT_NOW \
+  NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
+  SCARCE_RUN_CONF SCARCE_LEDGER SCARCE_STREAK_LIMIT SCARCE_REPLAN_LIMIT SCARCE_ACCEPT_PASSES \
+  GH CLAUDE_CONFIG_DIR FAKE_GH_FAIL
+mkdir -p "$T/home" "$T/config" "$T/state" "$T/bin" "$T/fake" "$T/sessions" "$T/beta"
+export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
+export TZ=UTC NOTIFY_DESKTOP=0
+
+NOW=$(python3 -c 'import calendar; print(calendar.timegm((2026, 1, 12, 12, 0, 0)))')
+# iso <seconds before NOW> -> that moment as 2026-01-12T11:59:00Z
+iso() { python3 -c 'import sys, time
+print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(sys.argv[1]) - int(sys.argv[2]))))' "$NOW" "$1"; }
+
+# run [VAR=value ...] command...: sets OUT, ERR, RC
+run() {
+  RC=0
+  OUT=$(env "$@" 2>"$T/err") || RC=$?
+  ERR=$(cat "$T/err")
+}
+report() { run TEAM_REPORT_NOW="$NOW" GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/notify" sh "$R" --config "$T/board.conf" "$@"; }
+# block <name>: that session's block, from its verdict line to the next empty line, with each
+# wrapped field joined back into one line
+block() {
+  printf '%s\n' "$OUT" | awk -v name="   $1" '
+    index($0, name) && !/^ / { on = 1 }
+    on && /^$/ { exit }
+    on && /^            / { sub(/^ +/, " "); held = held $0; next }
+    on { if (held != "") print held; held = $0 }
+    END { if (held != "") print held }'
+}
+# row <text>: the number of the first output line with that text (0 if none)
+row() { printf '%s\n' "$OUT" | grep -n -F -- "$1" | head -1 | cut -d: -f1 | grep . || echo 0; }
+calls() { if [ -f "$FAKE/gh.calls" ]; then wc -l < "$FAKE/gh.calls" | tr -d ' '; else echo 0; fi; }
+
+# ---- fixtures: a repository with a linked worktree, and a ledger ----
+G="git -c user.name=test -c user.email=test@example.invalid"
+git init -q "$T/alpha"
+git -C "$T/alpha" checkout -q -b feature/login
+# Two commits the remote's default branch holds (one of them inside the window), an old one of
+# the branch's own, and one of its own inside the window: only the last is the session's.
+GIT_AUTHOR_DATE="$(iso 900000)" GIT_COMMITTER_DATE="$(iso 900000)" $G -C "$T/alpha" commit -q --allow-empty -m init
+GIT_AUTHOR_DATE="$(iso 7200)" GIT_COMMITTER_DATE="$(iso 7200)" $G -C "$T/alpha" commit -q --allow-empty -m "landed by someone else"
+git -C "$T/alpha" update-ref refs/remotes/origin/main HEAD
+git -C "$T/alpha" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+GIT_AUTHOR_DATE="$(iso 400000)" GIT_COMMITTER_DATE="$(iso 400000)" $G -C "$T/alpha" commit -q --allow-empty -m "before the window"
+GIT_AUTHOR_DATE="$(iso 3600)" GIT_COMMITTER_DATE="$(iso 3600)" $G -C "$T/alpha" commit -q --allow-empty -m "in the window"
+git -C "$T/alpha" worktree add -q "$T/alpha-side" -b side
+ALPHA=$(cd "$T/alpha" && pwd -P)
+
+mkdir -p "$T/alpha/dev"
+printf 'SCARCE_LEDGER="%s"\n' "$T/ledger-alpha.tsv" > "$T/alpha/dev/scarce-run.conf"
+# ledger_row <seconds before NOW> <event> <id> <target> <result> <at> <cwd> <session>, as
+# dev/lib/scarce-run.sh writes them: open lines carry the worktree and the session, trial lines
+# the launch id, park lines the target alone.
+printf 'time\tevent\tid\tresource\ttarget\tkind\tresult\tat\tmeasure\tcwd\tsession\tquestion\tprediction\tchange\tnote\n' > "$T/ledger-alpha.tsv"
+ledger_row() { printf '%s\t%s\t%s\tbench\t%s\tprobe\t%s\t%s\t\t%s\t%s\t\t\t\t\n' "$(iso "$1")" "$2" "$3" "$4" "$5" "$6" "$7" "$8" >> "$T/ledger-alpha.tsv"; }
+ledger_row 10800 open L7 target-t "" "" "$ALPHA" ""
+ledger_row 10700 trial L7 target-t pass "" "" ""
+ledger_row 10600 trial L7 target-t pass "" "" ""
+ledger_row 10500 trial L7 target-t fail boot "" ""
+ledger_row 10400 close L7 "" "" "" "" ""
+ledger_row 200000 open L1 target-t "" "" "$ALPHA" ""
+ledger_row 199000 trial L1 target-t pass "" "" ""
+ledger_row 7200 open L5 target-s "" "" "$ALPHA" spin0001-ssss
+ledger_row 7100 trial L5 target-s fail boot "" ""
+ledger_row 7000 trial L5 target-s fail boot "" ""
+ledger_row 6900 trial L5 target-s fail boot "" ""
+ledger_row 6800 close L5 "" "" "" "" ""
+ledger_row 6000 open L6 target-p "" "" "$ALPHA" spin0001-ssss
+ledger_row 5900 trial L6 target-p aborted "" "" ""
+ledger_row 5800 close L6 "" "" "" "" ""
+ledger_row 5700 park "" target-p "" "" "" ""
+
+cat > "$T/board.conf" <<EOF
+BOARD_TRANSCRIPTS_DIR="$T/tr"
+BOARD_SESSIONS_DIR="$T/sessions"
+BOARD_CONTEXT_BUDGET=150000
+REPORT_SPIN_CALLS=20
+EOF
+
+# ---- fixtures: transcripts ----
+# Each session is written by the small builder below: human() a prompt the human typed, wake()
+# a scheduled prompt, call() one model call (a line per content block, as the CLI writes them;
+# copies > 1 adds the streamed copies of its first line, with a smaller usage), result() a tool
+# result, end() the end of a turn. A call is 40k of context and 1k of output unless it says so.
+python3 - "$T" "$NOW" "$HOME" <<'EOF'
+import json, os, sys, time
+T, NOW, HOME = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+ALPHA, SIDE, BETA = T + "/alpha", T + "/alpha-side", T + "/beta"
+
+
+def iso(ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+
+
+class Transcript(object):
+    def __init__(self, session, cwd, branch="", agent=None, bare=False, base="tr"):
+        folder = os.path.join(T, base, "-p-" + os.path.basename(cwd))
+        self.path = os.path.join(folder, session, "subagents", "agent-%s.jsonl" % agent) if agent \
+            else os.path.join(folder, session + ".jsonl")
+        self.name, self.cwd, self.branch, self.side, self.bare = session + (agent or ""), cwd, branch, bool(agent), bare
+        self.lines, self.calls, self.last = [], 0, 0
+
+    def add(self, kind, ago, **fields):
+        entry = {"type": kind, "timestamp": iso(ago)}
+        if not self.bare:
+            entry.update(cwd=self.cwd, gitBranch=self.branch, isSidechain=self.side)
+        entry.update(fields)
+        self.lines.append(entry)
+        self.last = ago
+        return self
+
+    def user(self, ago, text, **marks):
+        return self.add("user", ago, message={"role": "user", "content": text}, **marks)
+
+    def human(self, ago, text):
+        return self.user(ago, text, origin={"kind": "human"}, turnOrigin="human", promptSource="typed")
+
+    def wake(self, ago, text="Check the queue and report.", marked=True):
+        if not marked:      # an older CLI: isMeta alone
+            return self.user(ago, text, isMeta=True)
+        self.add("system", ago, subtype="scheduled_task_fire", content="a made-up schedule")
+        return self.user(ago, text, isMeta=True, turnOrigin="scheduled", promptSource="system", rowSource="recorded")
+
+    def call(self, ago, text="", tools=(), context=40000, out=1000, copies=1, stop=None):
+        self.calls += 1
+        blocks = ([{"type": "text", "text": text}] if text else []) + [
+            {"type": "tool_use", "id": "tool_%s_%d_%d" % (self.name, self.calls, i), "name": name, "input": given}
+            for i, (name, given) in enumerate(tools)] or [{"type": "thinking", "thinking": ""}]
+        usage = {"input_tokens": 1000, "cache_read_input_tokens": context - 3000, "cache_creation_input_tokens": 2000}
+        lines = [(blocks[0], 10 * (i + 1)) for i in range(copies - 1)] + [(block, out) for block in blocks]
+        for block, written in lines:
+            message = {"role": "assistant", "content": [block], "usage": dict(usage, output_tokens=written)}
+            if self.bare:
+                self.add("assistant", ago, message=message)
+            else:
+                message.update(id="msg_%s_%d" % (self.name, self.calls), stop_reason=stop or ("tool_use" if tools else "end_turn"))
+                self.add("assistant", ago, requestId="req_%s_%d" % (self.name, self.calls), message=message)
+        return self
+
+    def result(self, ago, text="made-up tool output"):
+        return self.user(ago, [{"type": "tool_result", "tool_use_id": "tool_x", "content": text}], toolUseResult={"stdout": text})
+
+    def end(self, ago, **fields):
+        return self.add("system", ago, subtype="turn_duration", **fields)
+
+    def write(self, written=None):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w") as f:
+            for entry in self.lines:
+                f.write(json.dumps(entry, separators=(",", ":") if len(self.lines) % 2 else (", ", ": ")) + "\n")
+        when = NOW - (self.last if written is None else written)
+        os.utime(self.path, (when, when))
+
+
+READ = ("Read", {"file_path": "/made/up/notes.txt"})
+
+# waiting on you: idle, and the last message asks. The first call is written three times.
+t = Transcript("wait0001-wwww", ALPHA, "feature/login")
+t.human(12000, "/goal An older goal")
+t.human(10800, "Thanks.\n/goal Ship the login form\nStart with the validators.")
+t.call(10700, "Reading the form.", [READ], copies=3).result(10690)
+t.call(10600, tools=[("Edit", {"file_path": "/made/up/form.py", "old_string": "a", "new_string": "b"})]).result(10590)
+t.add("pr-link", 9000, prRepository="example-org/alpha", prNumber=7, prUrl="https://github.com/example-org/alpha/pull/7")
+t.call(7800, "The form validates and the PR is merged.\n\n**Needs you:** approve the migration before the next deploy.")
+t.end(7800)
+t.add("system", 7500, subtype="away_summary", content="Made-up recap: the form validates. (turn off recaps in the settings)")
+t.write()
+
+# waiting on you: idle, and a recap newer than the human's last message names an action
+t = Transcript("wait0002-wwww", BETA)
+t.human(4000, "Compare the two schemas.")
+t.call(3900, "Both schemas are compared in the notes.\n\nNeeds you: nothing.").end(3900)
+t.add("system", 3600, subtype="away_summary", content="Made-up recap: two schemas compared. Next: your call on which one to keep.")
+t.write()
+
+# stale: busy, and nothing written for two hours
+t = Transcript("stale001-tttt", BETA)
+t.human(7400, "Run the long job.").call(7300, tools=[("Bash", {"command": "sleep 600"})])
+t.write(7200)
+
+# idle-burn: eight scheduled prompts, each answered "nothing new" at 300k of context. Four are
+# marked as an older CLI marks them. One wake looks twice; one line the CLI injects is no wake.
+t = Transcript("idle0001-iiii", BETA)
+t.add("ai-title", 14500, aiTitle="Queue watch")
+for i in range(8):
+    ago = 14400 - 1800 * i
+    t.wake(ago, marked=i >= 4)
+    t.call(ago - 10, tools=[READ], context=300000, out=100).result(ago - 20)
+    if i == 2:
+        t.user(ago - 25, "<system-reminder>a made-up reminder</system-reminder>", isMeta=True)
+        t.call(ago - 30, tools=[READ], context=300000, out=100).result(ago - 40)
+    t.call(ago - 50, "Nothing new.", context=300000, out=100).end(ago - 50)
+t.write()
+
+# spinning: a target of its launches is stopped and another is parked
+t = Transcript("spin0001-ssss", SIDE, "side")
+t.human(7300, "Run the bench.").call(7250, tools=[("Bash", {"command": "sh dev/lib/scarce-run.sh run --target target-s"})])
+t.result(5600).call(300, "The bench stops at boot again.", stop="tool_use")
+t.write()
+
+# spinning: calls over the threshold and nothing to show. Its goal is known from a check-in.
+t = Transcript("spin0002-ssss", BETA)
+t.human(5000, "Find the slow query.")
+for i in range(24):
+    t.call(4900 - 60 * i, tools=[READ]).result(4890 - 60 * i)
+t.user(600, "<task-notification>\n<summary>Goal check-in: made up</summary>\n</task-notification>\n"
+       "<system-reminder>Goal check-in: \u00abFind the slow query\u00bb is not done.</system-reminder>",
+       origin={"kind": "task-notification"}, queueOrigin={"kind": "task-notification", "source": "goal-checkin"},
+       turnOrigin="task_notification")
+t.call(590, "Still reading logs.", stop="tool_use")
+t.write()
+
+# on track: a commit, a PR opened and one merged, passed runs, calls that write, a subagent.
+# An old recap asks for the human, who has answered since.
+t = Transcript("track001-kkkk", ALPHA, "feature/login")
+t.add("system", 18000, subtype="away_summary", content="Made-up recap: the outline is done. Next: your call on the title.")
+t.human(14400, "Goal: Write the weekly report\nUse the numbers in the sheet.")
+t.call(14300, tools=[("Write", {"file_path": "/made/up/report.md", "content": "x"})], context=120000).result(14290)
+t.add("system", 14200, subtype="compact_boundary", content="made-up compaction")
+t.user(14190, "A made-up summary of the conversation so far.", isCompactSummary=True)
+t.call(14100, tools=[("Bash", {"command": "git -C /made/up commit -m report"})]).result(14090)
+t.user(14080, "<local-command-caveat>made up</local-command-caveat>", isMeta=True, rowSource="harness")
+t.user(14000, "<task-notification>\n<summary>a made-up task finished</summary>\n</task-notification>",
+       origin={"kind": "task-notification"}, turnOrigin="task_notification")
+t.user(13900, "A made-up message from another session.", isMeta=True, origin={"kind": "peer"}, turnOrigin="peer")
+t.human(3600, "Also add the totals.")
+for number in (7, 12, 9):
+    t.add("pr-link", 3500, prRepository="example-org/alpha", prNumber=number,
+          prUrl="https://github.com/example-org/alpha/pull/%d" % number)
+t.call(3400, "Totals added.").end(3400, pendingBackgroundAgentCount=2)
+t.human(300, "And the chart.")
+t.call(290, tools=[("Bash", {"command": "git log --grep commit"})], context=60000)
+t.write(120)
+t = Transcript("track001-kkkk", ALPHA, "feature/login", agent="a1")
+t.call(200, tools=[("Edit", {"file_path": "/made/up/chart.py", "old_string": "a", "new_string": "b"})]).call(180, "Chart drawn.")
+t.write()
+with open(t.path[:-len(".jsonl")] + ".meta.json", "w") as f:
+    json.dump({"agentType": "general-purpose", "description": "draw the chart"}, f)
+
+# active: calls, nothing to show yet. The goal is the CLI's own record of a /goal command.
+t = Transcript("active01-aaaa", BETA)
+t.user(900, "<command-name>/goal</command-name>\n<command-message>goal</command-message>\n"
+       "<command-args>Read the sheet in %s/sheets</command-args>" % HOME, rowSource="local")
+t.call(890, tools=[READ]).result(880).call(870, tools=[READ])
+t.write()
+
+# quiet: alive, last written three days ago
+t = Transcript("quiet001-qqqq", BETA)
+t.human(260000, "Tidy the docs.").call(259900, "Goal: Keep the docs tidy\nNothing else is open.").end(259900)
+t.write()
+
+# an older CLI: user and assistant lines only, with no ids, marks or other records
+t = Transcript("old00001-oooo", BETA, bare=True)
+t.user(700, "A made-up prompt.").call(690, "A made-up answer.").call(600, "A second made-up answer.")
+t.write()
+
+# the byte cap: three calls, 2.5 MB of tool results, then two calls
+t = Transcript("big00001-bbbb", BETA)
+t.human(18000, "Process the batch.")
+for i in range(3):
+    t.call(17900 - i, tools=[READ])
+for i in range(25):
+    t.result(3600, "x" * 100000)
+t.call(1800, tools=[READ]).result(1790).call(1780, tools=[READ])
+t.write()
+
+# ended sessions: one whose process is gone, one with no registry entry, one before the window
+t = Transcript("dead0001-dddd", BETA)
+t.add("ai-title", 3700, aiTitle="Typo fixer").human(3700, "Fix the typo.").call(3650, tools=[("Edit", {"file_path": "/made/up/a.md", "old_string": "a", "new_string": "b"})])
+t.result(3640).call(3600, "Typo fixed.").end(3600)
+t.write()
+t = Transcript("gone0001-gggg", BETA)
+t.add("ai-title", 5000, aiTitle="Gone without a trace").human(5000, "A made-up prompt.").call(4990, "A made-up answer.").end(4990)
+t.write()
+t = Transcript("past0001-pppp", BETA)
+t.add("ai-title", 200000, aiTitle="Long past").human(200000, "A made-up prompt.").call(199990, "A made-up answer.")
+t.write()
+
+# a second team, for a digest that cannot hold everyone: forty working sessions, one that waits
+for i in range(40):
+    t = Transcript("many%04d-mmmm" % i, BETA, base="tr-many")
+    t.human(600 + i, "/goal A made-up goal for session number %d, written long enough to fill a line of the digest" % i)
+    t.call(590, "Reading." if i else "Halfway.\n\nNeeds you: pick the split point for the made-up batch.", stop=None if not i else "tool_use")
+    t.write()
+EOF
+
+# ---- fixtures: the live registry ----
+sh -c 'exit 0' &
+DEAD_PID=$!
+wait "$DEAD_PID" || true
+# live <file> <session> <cwd> <name> <kind> <status> <status age> <up-time>
+live() {
+  cat > "$T/sessions/$1.json" <<EOF
+{"pid": $$, "sessionId": "$2", "cwd": "$3", "name": "$4", "kind": "$5", "status": "$6",
+ "statusUpdatedAt": $(( (NOW - $7) * 1000 )), "startedAt": $(( (NOW - $8) * 1000 ))}
+EOF
+}
+live $$ wait0001-wwww "$T/alpha" "login form" interactive idle 7800 18000
+live s2 wait0002-wwww "$T/beta" "schema review" interactive idle 3900 9000
+live s3 stale001-tttt "$T/beta" "long job" bg busy 10800 10900
+live s4 idle0001-iiii "$T/beta" "nightly check" bg idle 1200 90000
+live s5 spin0001-ssss "$T/alpha-side" "bench runner" interactive busy 300 9000
+live s6 spin0002-ssss "$T/beta" "log reader" interactive busy 600 9000
+live s7 track001-kkkk "$T/alpha" "report writer" interactive busy 120 9000
+live s8 active01-aaaa "$T/beta" "sheet reader" interactive busy 60 1000
+live s9 quiet001-qqqq "$T/beta" "docs tidy" interactive idle 259900 300000
+live s10 big00001-bbbb "$T/beta" "batch job" bg busy 60 20000
+mkdir -p "$T/sessions-many"
+i=0
+while [ "$i" -lt 40 ]; do
+  live "../sessions-many/m$i" "many$(printf '%04d' "$i")-mmmm" "$T/beta" "a made-up session number $i with a long name" bg idle 60 600
+  i=$((i + 1))
+done
+printf '{"pid": %s, "sessionId": "old00001-oooo"}\n' "$$" > "$T/sessions/s11.json"
+printf '{"pid": %s, "sessionId": "dead0001-dddd", "name": "a dead entry", "status": "busy"}\n' "$DEAD_PID" > "$T/sessions/$DEAD_PID.json"
+printf 'not json\n' > "$T/sessions/broken.json"
+
+# ---- fixtures: gh and notify.sh ----
+cat > "$T/bin/gh" <<'EOF'
+#!/bin/sh
+# Fake gh: records the call, then answers a GraphQL query with the file of that repository. As
+# the real one, it exits 1 when a number in the query is no PR, and still prints the others.
+echo call >> "$FAKE/gh.calls"
+printf '%s\n' "$*" >> "$FAKE/gh.args"
+if [ "${FAKE_GH_FAIL:-}" = 1 ]; then echo "HTTP 502: Bad Gateway (made up)" >&2; exit 1; fi
+owner=""; name=""
+for a in "$@"; do
+  case $a in owner=*) owner=${a#owner=} ;; name=*) name=${a#name=} ;; esac
+done
+cat "$FAKE/graphql-${owner}_${name}.json"
+echo "gh: Could not resolve to a PullRequest with the number of 12." >&2
+exit 1
+EOF
+cat > "$FAKE/graphql-example-org_alpha.json" <<EOF
+{"data": {"repository": {
+  "p7": {"number": 7, "state": "MERGED", "isDraft": false, "title": "Login form: validate the email field",
+         "createdAt": "$(iso 108000)", "mergedAt": "$(iso 9000)", "closedAt": "$(iso 9000)",
+         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}},
+  "p9": {"number": 9, "state": "OPEN", "isDraft": true, "title": "Weekly report",
+         "createdAt": "$(iso 3500)", "mergedAt": null, "closedAt": null,
+         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING"}}}]}},
+  "p12": null}},
+ "errors": [{"type": "NOT_FOUND", "path": ["repository", "p12"]}]}
+EOF
+cat > "$T/bin/notify" <<'EOF'
+#!/bin/sh
+# Fake notify.sh: keeps its arguments and its stdin, and answers as the real one does.
+printf '%s\n' "$*" > "$FAKE/notify.args"
+cat > "$FAKE/notify.stdin"
+echo "notify: sent by a made-up sink"
+EOF
+chmod +x "$T/bin/gh" "$T/bin/notify"
+
+echo "team-report: header and order"
+report
+is "exit 0" "$RC" 0
+is "nothing on stderr" "$ERR" ""
+has "time, window and the live sessions" "$OUT" "TEAM REPORT   2026-01-12 12:00 UTC   last 24h   11 session(s)"
+has "counts by verdict" "$OUT" "verdicts  2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet;"
+has "total calls and volume" "$OUT" "cost      64 calls, 7.1M tokens (input side + output; a cache read counts in full)"
+has "the largest waste is named" "$OUT" "waste     nightly check: 5.1M tokens in 8 wakes that changed nothing"
+if [ "$(row 'WAITING ON YOU   login form')" -lt "$(row 'STALE   long job')" ] \
+  && [ "$(row 'STALE   long job')" -lt "$(row 'IDLE-BURN + OVER BUDGET   nightly check')" ] \
+  && [ "$(row 'IDLE-BURN + OVER BUDGET   nightly check')" -lt "$(row 'SPINNING   log reader')" ] \
+  && [ "$(row 'SPINNING   log reader')" -lt "$(row 'ON TRACK   report writer')" ] \
+  && [ "$(row 'ON TRACK   report writer')" -lt "$(row 'ACTIVE   batch job')" ] \
+  && [ "$(row 'ACTIVE   batch job')" -lt "$(row 'QUIET   docs tidy')" ]; then
+  ok "needs-you first, then stale, idle-burn and spinning, then on track, active, quiet"
+else bad "order" "$OUT"; fi
+if [ "$(row 'ACTIVE   batch job')" -lt "$(row 'ACTIVE   sheet reader')" ] \
+  && [ "$(row 'SPINNING   log reader')" -lt "$(row 'SPINNING   bench runner')" ]; then
+  ok "within a verdict, the larger volume first"; else bad "order by volume" "$OUT"; fi
+is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | awk 'length($0) > 100' | wc -l | tr -d ' ')" 0
+has "a long field wraps under its label" "$OUT" "            subagents: 0 live, 0 pending"
+hasnt "a registry entry whose process is gone is not listed" "$OUT" "Typo fixer"
+hasnt "nor a transcript with no registry entry" "$OUT" "Gone without a trace"
+
+echo "team-report: waiting on you"
+B=$(block "login form")
+has "verdict with its reason and age" "$B" "why       for 2h10m; its last message asks"
+has "kind, status, up-time, last write, project and branch" "$B" "state     interactive, idle 2h10m, up 5h00m, last write 2h05m ago; alpha feature/login"
+has "the goal is the latest /goal line the human typed" "$B" "goal      Ship the login form [/goal]"
+has "the recap, with its age and without the CLI's hint" "$B" "recap     2h05m ago: Made-up recap: the form validates."
+hasnt "the hint is gone" "$B" "turn off recaps"
+has "the Needs you sentence of the last message" "$B" "needs you approve the migration before the next deploy."
+has "a merged PR, by one gh call" "$B" "PRs       #7 merged"
+has "streamed copies of one call count once, with the largest usage" "$B" "cost      3 calls, 123k tokens; context 40k now, 40k peak; no wakes"
+has "evidence: the worktree's launch, the write, the turn, the human's messages" "$B" \
+  "evidence  commits: 1; runs: 2 passed, 1 failed; 1 call that writes; 1 turn; 2 messages from you; subagents: 0 live, 0 pending"
+B=$(block "schema review")
+has "a recap that names an action for the human" "$B" "why       for 1h00m; its recap names an action for you"
+hasnt "\"Needs you: nothing\" is not a need" "$B" "needs you"
+has "a folder that is no repository" "$B" "state     interactive, idle 1h05m, up 2h30m, last write 1h00m ago; beta -"
+has "no ledger, no runs" "$B" "evidence  commits: ?; 0 calls that write; 1 turn; 1 message from you; subagents: 0 live, 0 pending"
+
+echo "team-report: stale, idle-burn, spinning"
+B=$(block "long job")
+has "busy with no write for over an hour" "$B" "why       busy, but nothing written for 2h00m"
+has "a background session" "$B" "state     bg, busy 3h00m, up 3h01m, last write 2h00m ago"
+has "no goal: not stated, and no title to show" "$B" "goal      (not stated)"
+B=$(block "nightly check")
+has "idle-burn with its share and volume, and the budget flag" "$B" \
+  "why       8 of 8 wakes changed nothing and hold 100% of its calls (5.1M tokens); over budget: context 300k of 150k"
+has "no goal: not stated, then the title" "$B" "goal      (not stated) Queue watch"
+has "no recap: the start of the last message" "$B" "last said 29m ago: Nothing new."
+has "scheduled prompts are not the human" "$B" "0 messages from you"
+has "cost at a large context" "$B" "cost      17 calls, 5.1M tokens; context 300k now, 300k peak; 8 wakes with 100% of the calls:"
+has "wakes of both markings are counted, the injected line is not" "$B" "8 wakes with 100% of the calls: 8 changed nothing,"
+has "a look and a short reply: at most one tool call" "$B" "8 changed nothing, 7 of those a look and a short reply"
+B=$(block "bench runner")
+has "a stopped and a parked target of its launches" "$B" "why       target target-p is parked; target target-s is stopped"
+has "its failed trials; an aborted one is neither" "$B" "runs: 0 passed, 3 failed"
+has "a linked worktree and its branch" "$B" "alpha-side side"
+B=$(block "log reader")
+has "calls over the threshold with nothing to show" "$B" "why       25 calls and nothing to show: no PR, commit, passed run or call that writes"
+has "the goal from the CLI's check-in" "$B" "goal      Find the slow query [goal check-in]"
+has "a goal check-in is a wake, not a message from the human" "$B" "1 message from you; subagents"
+has "and it changed nothing" "$B" "1 wake with 4% of the calls: 1 changed nothing, 1 of those a look and a short reply"
+
+echo "team-report: on track, active, quiet"
+B=$(block "report writer")
+has "what it has to show" "$B" "why       1 commit, 1 PR merged, 1 PR opened, 1 PR linked, 2 runs passed, 3 calls that write"
+has "the goal from the human's first message" "$B" "goal      Write the weekly report [the human's Goal: line]"
+has "a recap older than the human's last message is shown, and asks nothing" "$B" "recap     5h00m ago: Made-up recap: the outline is done."
+has "human messages apart from injected lines, notices and other sessions" "$B" "3 messages from you; 2 notices"
+has "commits of its own in the window, runs, turns" "$B" "evidence  commits: 1; runs: 2 passed, 1 failed; 3 calls that write; 1 turn;"
+has "calls that write: a tool that writes, a commit, a subagent's edit; a git log is none" "$B" "; 3 calls that write;"
+hasnt "a launch that names another session is not its own" "$B" "3 failed"
+has "live subagents and pending background agents" "$B" "subagents: 1 live, 2 pending"
+has "PRs: the latest first, state and checks; a number that is no PR" "$B" "PRs       #9 draft ci:run, #12, #7 merged"
+has "calls and volume with the subagent's, context now and peak, compactions" "$B" \
+  "cost      6 calls, 346k tokens (2 calls, 82k in subagents); context 60k now, 120k peak; 1 compaction; no wakes"
+B=$(block "sheet reader")
+has "calls and nothing to show yet" "$B" "why       2 calls, nothing to show yet"
+has "the goal from the CLI's record of /goal, home folder masked" "$B" "goal      Read the sheet in ~/sheets [/goal]"
+B=$(block "docs tidy")
+has "alive with nothing in the window" "$B" "why       nothing in the window"
+has "where it stands comes from its last lines" "$B" "goal      Keep the docs tidy [its own Goal: line]"
+has "and its last message" "$B" "last said 3d00h ago: Goal: Keep the docs tidy Nothing else is open."
+has "no cost" "$B" "cost      0 calls, 0 tokens; context 40k now, ? peak; no wakes"
+
+echo "team-report: an older CLI"
+B=$(block "old00001")
+has "a registry entry with nothing but a pid, named by its id" "$B" "ACTIVE   old00001"
+has "no status, no up-time" "$B" "state     session, status unknown, last write 10m ago"
+has "lines with no ids are a call each" "$B" "cost      2 calls, 82k tokens"
+has "a plain user line is the human" "$B" "0 turns; 1 message from you"
+has "its last message" "$B" "last said 10m ago: A second made-up answer."
+mkdir -p "$T/lonely"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/no-such" sh "$R" --config "$T/board.conf" --no-gh
+is "no registry: exit 0" "$RC" 0
+has "no registry: sessions by their last write" "$OUT" "note      no session registry: a session written in the last 15 min is taken as live"
+has "the ones written lately" "$OUT" "5 session(s)"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/no-such" BOARD_TRANSCRIPTS_DIR="$T/no-such" sh "$R" --config "$T/board.conf"
+is "no registry and no transcripts: exit 0" "$RC" 0
+has "a report with a note" "$OUT" "note      no transcripts folder and no session registry: there is nothing to report on"
+has "and no session" "$OUT" "0 session(s)"
+run TEAM_REPORT_NOW="$NOW" BOARD_TRANSCRIPTS_DIR="$T/no-such" sh "$R" --config "$T/board.conf"
+has "a registry with no transcripts: every session is still listed" "$OUT" "11 session(s)"
+has "as quiet" "$(block "schema review")" "why       no transcript found"
+has "its name, kind and status are the registry's" "$(block "schema review")" "state     interactive, idle 1h05m, up 2h30m; beta -"
+
+echo "team-report: the byte cap"
+report --no-gh
+has "inside the cap, the whole window is read" "$(block "batch job")" "cost      5 calls, 205k tokens"
+hasnt "and nothing is said" "$(block "batch job")" "REPORT_TAIL_MB"
+run TEAM_REPORT_NOW="$NOW" REPORT_TAIL_MB=1 sh "$R" --config "$T/board.conf" --no-gh
+B=$(block "batch job")
+has "past the cap, only the transcript's end is read" "$B" "cost      2 calls, 82k tokens"
+has "and the block says what its counts cover" "$B" "note      the window was cut by REPORT_TAIL_MB: the counts cover the last 30m of the 24h"
+
+echo "team-report: window and ended sessions"
+report --hours 0.1 --no-gh
+has "a shorter window" "$OUT" "last 0.1h"
+has "counts only what is inside it" "$(block "report writer")" "cost      3 calls, 143k tokens (2 calls, 82k in subagents)"
+has "a session with nothing inside it is quiet" "$OUT" "QUIET   sheet reader"
+has "a session that asked before the window is still waiting" "$(block "login form")" "why       for 2h10m; its last message asks"
+report --all
+has "--all adds sessions that ended inside the window" "$OUT" "13 session(s)"
+has "a session whose process is gone, by its title" "$(block "Typo fixer")" "state     session, ended 1h00m ago; beta -"
+has "judged like the others" "$OUT" "ON TRACK   Typo fixer"
+has "a session with no registry entry, by its title" "$OUT" "ACTIVE   Gone without a trace"
+hasnt "a session last written before the window is not listed" "$OUT" "Long past"
+
+echo "team-report: gh"
+rm -f "$FAKE/gh.calls" "$FAKE/gh.args"
+rm -rf "$T/state/agent-harness/board-cache"
+report
+is "one gh call for one repository" "$(calls)" 1
+has "it asks for the linked PRs by number" "$(cat "$FAKE/gh.args")" "p12: pullRequest(number: 12)"
+has "of that repository" "$(cat "$FAKE/gh.args")" "-f owner=example-org -f name=alpha"
+report
+is "the answer is cached between runs" "$(calls)" 1
+run TEAM_REPORT_NOW="$NOW" GH="$T/bin/gh" BOARD_GH_CACHE_SEC=0 FAKE_GH_FAIL=1 sh "$R" --config "$T/board.conf"
+is "a failing gh is not a failure" "$RC" 0
+has "it is a note with the reason" "$OUT" "note      PRs of example-org/alpha not checked: gh error: HTTP 502"
+has "a PR whose state is not known is listed by number" "$(block "report writer")" "PRs       #9, #12, #7"
+has "and still counts as something to show" "$(block "report writer")" "3 PRs linked"
+run TEAM_REPORT_NOW="$NOW" GH=no-such-gh sh "$R" --config "$T/board.conf"
+is "a missing gh is not a failure" "$RC" 0
+has "it is a note" "$OUT" "note      PR states not checked: gh not found"
+before=$(calls)
+report --no-gh
+has "--no-gh is a note" "$OUT" "note      PR states not checked: --no-gh"
+is "and calls nothing" "$(calls)" "$before"
+
+echo "team-report: config"
+run TEAM_REPORT_NOW="$NOW" REPORT_SPIN_CALLS=30 sh "$R" --config="$T/board.conf" --no-gh
+has "the environment wins over the config file" "$OUT" "ACTIVE   log reader"
+run TEAM_REPORT_NOW="$NOW" STATUS_BOARD_CONF="$T/board.conf" REPORT_STALE_MIN=180 REPORT_IDLE_WAKES=9 BOARD_CONTEXT_BUDGET=400000 sh "$R" --no-gh
+hasnt "REPORT_STALE_MIN moves the stale rule" "$OUT" "STALE"
+hasnt "REPORT_IDLE_WAKES moves the idle-burn rule" "$OUT" "IDLE-BURN"
+hasnt "BOARD_CONTEXT_BUDGET moves the budget flag" "$OUT" "OVER BUDGET"
+has "STATUS_BOARD_CONF names the config" "$OUT" "11 session(s)"
+run TEAM_REPORT_NOW="$NOW" REPORT_IDLE_SHARE=101 REPORT_SHORT_REPLY=5 sh "$R" --config "$T/board.conf" --no-gh
+hasnt "REPORT_IDLE_SHARE moves the idle-burn rule" "$OUT" "IDLE-BURN"
+has "REPORT_SHORT_REPLY is the length of a short reply" "$(block "nightly check")" "8 changed nothing, 0 of those a look and a short reply"
+run TEAM_REPORT_NOW="$NOW" REPORT_WRITE_TOOLS="Read" sh "$R" --config "$T/board.conf" --no-gh
+has "REPORT_WRITE_TOOLS names the tools that write" "$OUT" "ON TRACK   log reader"
+run TEAM_REPORT_NOW="$NOW" REPORT_CHANGE_COMMANDS='git' sh "$R" --config "$T/board.conf" --no-gh
+has "REPORT_CHANGE_COMMANDS names the shell commands that write" "$(block "report writer")" "; 4 calls that write;"
+run TEAM_REPORT_NOW="$NOW" XDG_STATE_HOME="$T/empty-state" sh "$R" --no-gh
+is "no config: exit 0" "$RC" 0
+has "no config: the report is still written" "$OUT" "TEAM REPORT"
+
+echo "team-report: usage"
+report --bogus; is "unknown option" "$RC" 4
+report --hours 0; is "--hours 0" "$RC" 4
+report --hours soon; is "--hours needs a number" "$RC" 4
+report --format html; is "unknown format" "$RC" 4
+run sh "$R" --config "$T/no-such.conf"; is "a named config that does not exist" "$RC" 4
+has "said under its own name" "$ERR" "team-report: no config file at"
+run REPORT_SPIN_CALLS=many sh "$R" --config "$T/board.conf" --no-gh; is "a setting that is not a number" "$RC" 4
+run REPORT_CHANGE_COMMANDS='(' sh "$R" --config "$T/board.conf" --no-gh; is "a pattern that does not compile" "$RC" 4
+report --help; is "--help exits 0" "$RC" 0
+has "and prints the usage" "$OUT" "--format {text,markdown,digest}"
+
+echo "team-report: markdown"
+report --format markdown
+is "markdown exits 0" "$RC" 0
+has "a title" "$(printf '%s\n' "$OUT" | head -1)" "# Team report, 2026-01-12 12:00 UTC"
+has "a section per session" "$OUT" "## WAITING ON YOU: login form"
+has "the goal in full" "$OUT" "- Goal: Ship the login form  [/goal]"
+has "each PR with its link, state and title" "$OUT" "  - [example-org/alpha#9](https://github.com/example-org/alpha/pull/9) draft ci:run: Weekly report"
+has "a PR whose state is not known" "$OUT" "  - [example-org/alpha#12](https://github.com/example-org/alpha/pull/12) (state not checked)"
+has "the session id, for a look at its transcript" "$OUT" "(session wait0001)"
+
+echo "team-report: digest"
+report --format digest
+is "digest exits 0" "$RC" 0
+has "digest header" "$(printf '%s\n' "$OUT" | sed -n 1p)" "team report 2026-01-12 12:00 UTC, last 24h: 11 session(s)"
+has "digest counts" "$(printf '%s\n' "$OUT" | sed -n 2p)" "2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; 1 over budget"
+has "digest cost and waste" "$(printf '%s\n' "$OUT" | sed -n 3p)" "64 calls, 7.1M tokens; waste: nightly check: 5.1M tokens in 8 wakes that changed nothing"
+has "a session: verdict, name, reason" "$OUT" "- WAITING ON YOU: login form: for 2h10m; its last message asks"
+has "then what it needs and what it cost" "$OUT" "  needs you: approve the migration before the next deploy. | 3 calls, 123k"
+has "or its goal" "$OUT" "  goal: Write the weekly report | 6 calls, 346k"
+chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
+if [ "$chars" -le 1800 ] && [ "$chars" -gt 1200 ]; then ok "digest is at most 1,800 characters ($chars)"; else bad "digest length" "$chars"; fi
+is "no digest line is longer than 150 characters" "$(printf '%s\n' "$OUT" | awk 'length($0) > 150' | wc -l | tr -d ' ')" 0
+has "the quiet sessions share one line" "$(printf '%s\n' "$OUT" | tail -1)" "- QUIET (1): docs tidy"
+is "every session has its two lines when there is room" "$(printf '%s\n' "$OUT" | grep -c '^  ')" 10
+# A team too large for one digest: second lines go first, then sessions, by whole lines.
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-many" BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf" --no-gh --format digest
+chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
+if [ "$chars" -le 1800 ] && [ "$chars" -gt 1500 ]; then ok "a long digest is still at most 1,800 characters ($chars)"; else bad "long digest length" "$chars"; fi
+has "it counts every session" "$(printf '%s\n' "$OUT" | sed -n 1p)" "40 session(s)"
+named=$(printf '%s\n' "$OUT" | grep -c '^- [A-Z]')
+left=$(printf '%s\n' "$OUT" | sed -n 's/^- and \([0-9]*\) more in the full report$/\1/p')
+is "the sessions it names and the ones it leaves out add up" "$((named + ${left:-0}))" 40
+is "it ends on a whole line that says how many are left out" "$(printf '%s\n' "$OUT" | tail -1)" "- and $left more in the full report"
+has "needs-you comes first" "$(printf '%s\n' "$OUT" | sed -n 4p)" "- WAITING ON YOU: a made-up session number 0 with a long name"
+has "and keeps what it needs from the human" "$(printf '%s\n' "$OUT" | sed -n 5p)" "  needs you: pick the split point for the made-up batch. | 1 call, 41k"
+is "the other second lines went first" "$(printf '%s\n' "$OUT" | grep -c '^  ')" 1
+is "every line is a whole line" "$(printf '%s\n' "$OUT" | sed 1,3d | grep -v -c -e '^- [A-Z]' -e '^  needs you: ' -e '^- and [0-9]* more in the full report$' || true)" 0
+
+echo "team-report: send"
+report --format digest --send
+is "--send exits 0" "$RC" 0
+is "notify.sh is called with the kind, the project and the half-day key" "$(cat "$FAKE/notify.args")" \
+  "send --kind info --project team --key team-report-2026-01-12-pm -"
+is "the digest goes in on stdin, whole" "$(cat "$FAKE/notify.stdin")" "$(printf '%s\n' "$OUT" | sed '$d')"
+is "what notify.sh said is printed last" "$(printf '%s\n' "$OUT" | tail -1)" "notify: sent by a made-up sink"
+run TEAM_REPORT_NOW=$((NOW - 14400)) GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/notify" sh "$R" --config "$T/board.conf" --no-gh --send
+has "a morning report has the morning key" "$(cat "$FAKE/notify.args")" "--key team-report-2026-01-12-am -"
+has "--send with the text format prints the report" "$OUT" "TEAM REPORT   2026-01-12 08:00 UTC"
+has "and sends the digest" "$(sed -n 1p "$FAKE/notify.stdin")" "team report 2026-01-12 08:00 UTC, last 24h"
+rm -f "$FAKE/notify.args"
+report --no-gh
+if [ -f "$FAKE/notify.args" ]; then bad "without --send nothing is sent" "notify.sh was called"; else ok "without --send nothing is sent"; fi
+run TEAM_REPORT_NOW="$NOW" TEAM_REPORT_NOTIFY="$T/no-such-notify" sh "$R" --config "$T/board.conf" --no-gh --send
+is "a missing notify.sh is not a failure" "$RC" 0
+has "it is said" "$(printf '%s\n' "$OUT" | tail -1)" "team-report: not sent, no notify.sh beside this script"
+# shellcheck disable=SC2016  # the fake curl is written out as it is
+printf '#!/bin/sh\ncat > /dev/null\nfor a in "$@"; do case $a in @*) cp "${a#@}" "$FAKE/posted.json" ;; esac; done\nprintf 204\n' > "$T/bin/curl"
+chmod +x "$T/bin/curl"
+run TEAM_REPORT_NOW="$NOW" NOTIFY_NOW="$NOW" NOTIFY_CURL="$T/bin/curl" NOTIFY_DISCORD_WEBHOOK_URL=https://hooks.invalid/w/made-up \
+  sh "$R" --config "$T/board.conf" --no-gh --format digest --send
+has "through the real notify.sh: its answer" "$(printf '%s\n' "$OUT" | tail -1)" "notify: sent by discord (team-report-2026-01-12-pm)"
+POSTED=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["content"])' "$FAKE/posted.json")
+has "the post starts with the kind and the project" "$(printf '%s\n' "$POSTED" | sed -n 1p)" "[info] team: team report 2026-01-12 12:00 UTC"
+has "and keeps its lines" "$(printf '%s\n' "$POSTED" | sed -n 4p)" "- WAITING ON YOU: login form"
+
+echo "team-report: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

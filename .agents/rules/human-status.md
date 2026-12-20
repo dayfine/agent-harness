@@ -13,6 +13,9 @@ spends agent tokens.
 - **Push: `dev/lib/notify.sh`.** One message to the phone or the desktop,
   kept in an attention file that the board lists until it is resolved.
 
+`dev/lib/team-report.sh` is the stand-up over the last day: each session's
+goal, evidence, cost and a verdict; `--send` pushes its digest as `info`.
+
 Setup of the webhook, the phone and the hook: `docs/notify-setup.md`.
 
 ## What earns a push

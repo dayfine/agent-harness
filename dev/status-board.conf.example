@@ -1,9 +1,9 @@
 # harness: template
-# status-board.conf.example -- settings for dev/lib/status-board.sh.
+# status-board.conf.example -- settings for dev/lib/status-board.sh and dev/lib/team-report.sh.
 # Copy it to ~/.config/agent-harness/board.conf (or anywhere, and point STATUS_BOARD_CONF or
 # --config at it) and edit. Keep your copy outside the repo: it lists folders of your machine.
 #
-# It is a shell file that the board sources: keep it to assignments. Every variable is
+# It is a shell file that both scripts source: keep it to assignments. Every variable is
 # optional, and one that is set in the environment wins over this file.
 
 # The projects on the board: absolute roots, one per line. A linked worktree may be listed
@@ -35,3 +35,30 @@ $HOME/src/beta
 # Handoff docs, relative to each project root; the newest is the one with the latest
 # YYYY-MM-DD in its file name (the rule of dev/lib/session-brief.sh).
 #BOARD_HANDOFF_GLOB="dev/notes/next-session-priorities-*.md"
+
+# ---- dev/lib/team-report.sh ----
+# The report reads the session folders, BOARD_SESSION_WINDOW_MIN, BOARD_CONTEXT_BUDGET and
+# BOARD_GH_CACHE_SEC above, and the thresholds of its verdicts below.
+
+# stale: a busy session that has written nothing for this many minutes.
+#REPORT_STALE_MIN=60
+
+# idle-burn: at least this many scheduled wakes in the window, and at least this percentage
+# of the window's calls in wakes that changed nothing.
+#REPORT_IDLE_WAKES=6
+#REPORT_IDLE_SHARE=80
+
+# spinning: at least this many calls in the window and nothing to show for them.
+#REPORT_SPIN_CALLS=150
+
+# A wake's reply is short under this many characters.
+#REPORT_SHORT_REPLY=300
+
+# Megabytes read from the end of one transcript; a window that reaches further is cut there.
+#REPORT_TAIL_MB=64
+
+# What counts as a call that writes: these tools, and a shell command that matches this
+# regular expression of python3 (default: git commit, push, merge, rebase ...; gh pr or issue
+# create, merge, comment ...; see the script).
+#REPORT_WRITE_TOOLS="Write Edit MultiEdit NotebookEdit"
+#REPORT_CHANGE_COMMANDS='\b(git|jj) +(commit|push)\b'

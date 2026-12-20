@@ -99,6 +99,20 @@ Commands below are run from the repo root.
    The scheduler runs it as you, so it needs the webhook file and, for the PR
    counts, `gh` on its `PATH` and logged in.
 
+7. **Optional: a team report twice a day.** `team-report.sh` gives each live
+   session a block: its goal, what it has to show for the last 24 hours, what
+   it cost, and a verdict (waiting on you, stale, idle-burn, spinning, on
+   track, active, quiet). `--send` posts its digest, at most 1,800 characters,
+   as one `info` message whose key names the half-day. A cron line for 08:00
+   and 20:00, with the script's full path:
+
+   ```sh
+   0 8,20 * * * sh /full/path/to/dev/lib/team-report.sh --format digest --send
+   ```
+
+   It reads the board's config, and the same note about `gh` applies. Run it
+   with no option for the full report on the terminal.
+
 ## What gets sent
 
 - Three kinds, shown as a prefix with the project: `[needs you] alpha: ...`,

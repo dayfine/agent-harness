@@ -20,6 +20,9 @@ on:
       - 'bin/test-notify.sh'
       - 'dev/lib/status-board.sh'
       - 'bin/test-status-board.sh'
+      - 'dev/lib/agent-sessions.sh'
+      - 'dev/lib/team-report.sh'
+      - 'bin/test-team-report.sh'
 
 jobs:
   check-harness:
@@ -51,3 +54,6 @@ jobs:
       - name: Test status-board.sh
         if: hashFiles('bin/test-status-board.sh') != ''
         run: sh bin/test-status-board.sh
+      - name: Test team-report.sh
+        if: hashFiles('bin/test-team-report.sh') != ''
+        run: sh bin/test-team-report.sh
