@@ -3,7 +3,9 @@
 # Frontmatter linter for the agent-harness layer model.
 #
 # Verifies every .agents/agents/*.md and .agents/rules/*.md file has a
-# `harness:` field, and every .github/workflows/*.yml and dev/lib/*.sh file
+# `harness:` field, and every .github/workflows/*.yml, dev/lib/*.sh and
+# dev/lib/*.py file (a module's own tests, dev/lib/*_test.py, are never
+# synced and need no tag)
 # has a `# harness:` comment with a recognised value. Fails fast with the
 # offending file paths if anything is missing or malformed.
 #
@@ -54,7 +56,7 @@ for d in ".github/workflows" "dev/lib" "bin"; do
     if [ "$d" = "bin" ]; then
       found=$(find "$REPO_ROOT/$d" -maxdepth 1 -type f \( -name "*.sh" -o -name "*.yml" -o ! -name "*.*" \) ! -name "test-*.sh" 2>/dev/null)
     else
-      found=$(find "$REPO_ROOT/$d" -maxdepth 1 -type f \( -name "*.sh" -o -name "*.yml" \) ! -name "test-*.sh" 2>/dev/null)
+      found=$(find "$REPO_ROOT/$d" -maxdepth 1 -type f \( -name "*.sh" -o -name "*.py" -o -name "*.yml" \) ! -name "test-*.sh" ! -name "*_test.py" 2>/dev/null)
     fi
     set -e
     [ -n "$found" ] && SH_YML_FILES="$SH_YML_FILES
