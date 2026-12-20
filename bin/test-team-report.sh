@@ -1,7 +1,8 @@
 #!/bin/sh
-# Tests for dev/lib/team-report.sh. Offline: a made-up session registry, made-up transcripts
-# and ledger, a fake gh and a fake notify.sh that record what they are given. HOME and the XDG
-# folders point into a temp dir, the clock is fixed and the zone is UTC, so every age is exact.
+# Tests for dev/lib/team-report.sh. Offline: a made-up session registry, made-up transcripts,
+# ledger and quota log, a fake gh and a fake notify.sh that record what they are given. HOME
+# and the XDG folders point into a temp dir, the clock is fixed and the zone is UTC, so every
+# age is exact.
 # Run with: sh bin/test-team-report.sh
 set -eu
 
@@ -25,6 +26,7 @@ is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"
 
 unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
   BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF \
+  BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT \
   REPORT_STALE_MIN REPORT_IDLE_WAKES REPORT_IDLE_SHARE REPORT_SPIN_CALLS REPORT_SHORT_REPLY REPORT_TAIL_MB \
   REPORT_WRITE_TOOLS REPORT_CHANGE_COMMANDS TEAM_REPORT_NOTIFY TEAM_REPORT_NOW \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
@@ -628,6 +630,56 @@ has "through the real notify.sh: its answer" "$(printf '%s\n' "$OUT" | tail -1)"
 POSTED=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["content"])' "$FAKE/posted.json")
 has "the post starts with the kind and the project" "$(printf '%s\n' "$POSTED" | sed -n 1p)" "[info] team: team report 2026-01-12 12:00 UTC"
 has "and keeps its lines" "$(printf '%s\n' "$POSTED" | sed -n 4p)" "- WAITING ON YOU: login form"
+
+echo "team-report: plan quota"
+# quota_log FILE ROW...: write a quota log. A row is "AGO 5H_PCT 5H_RESETS WEEK_PCT WEEK_RESETS":
+# seconds before NOW, then each window's percentage and its reset time in seconds after NOW;
+# "-" is an empty field. bin/test-status-board.sh has every state and this fixture's arithmetic.
+quota_log() {
+  log=$1
+  shift
+  mkdir -p "$(dirname "$log")"
+  printf 'epoch\tfive_hour_pct\tfive_hour_resets\tseven_day_pct\tseven_day_resets\n' > "$log"
+  printf '%s\n' "$@" | awk -v now="$NOW" '
+    function at(x) { return x == "-" ? "" : sprintf("%d", now + x) }
+    function pct(x) { return x == "-" ? "" : x }
+    { printf "%d\t%s\t%s\t%s\t%s\n", now - $1, pct($2), at($3), pct($4), at($5) }' >> "$log"
+}
+WEEK="week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset"
+COUNTS="2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; 1 over budget"
+quota_log "$T/state/agent-harness/quota-log.tsv" "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+report
+is "text: the board's line under the title, from the log at its default path" "$(printf '%s\n' "$OUT" | sed -n 2p)" "QUOTA $WEEK  FAST"
+has "text: then the counts" "$(printf '%s\n' "$OUT" | sed -n 3p)" "  verdicts  2 waiting on you"
+report --format markdown
+has "markdown: a line of the header" "$OUT" "- Quota: $WEEK FAST"
+report --format digest
+is "digest: the second line" "$(printf '%s\n' "$OUT" | sed -n 2p)" "quota $WEEK FAST"
+is "digest: then the counts" "$(printf '%s\n' "$OUT" | sed -n 3p)" "$COUNTS"
+report --format digest --send
+is "the digest that is sent has it" "$(sed -n 2p "$FAKE/notify.stdin")" "quota $WEEK FAST"
+rm -f "$T/state/agent-harness/quota-log.tsv"
+quota_log "$T/elsewhere/quota.tsv" "1200 18 9000 39.5 302400" "0 20 9000 40.5 302400"
+{ cat "$T/board.conf"; printf 'BOARD_QUOTA_LOG="%s"\n' "$T/elsewhere/quota.tsv"; } > "$T/quota.conf"
+run TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/quota.conf" --no-gh --format digest
+is "BOARD_QUOTA_LOG in the config file: the week second" "$(printf '%s\n' "$OUT" | sed -n 2p)" \
+  "quota week 40.5% used, 50% elapsed, pace 0.5%/h (last hour 3.0%/h): lasts to the reset in 4d ok"
+is "the 5-hour window third" "$(printf '%s\n' "$OUT" | sed -n 3p)" \
+  "quota 5h 20% used, 50% elapsed, pace 8.0%/h (last hour 6.0%/h): lasts to the reset in 2h30m ok"
+is "and the counts after both" "$(printf '%s\n' "$OUT" | sed -n 4p)" "$COUNTS"
+# The team too large for one digest: sessions are left out, the quota lines are not.
+run TEAM_REPORT_NOW="$NOW" BOARD_QUOTA_LOG="$T/elsewhere/quota.tsv" BOARD_SESSIONS_DIR="$T/sessions-many" \
+  BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf" --no-gh --format digest
+chars=$(printf '%s' "$OUT" | wc -m | tr -d ' ')
+if [ "$chars" -le 1800 ] && [ "$chars" -gt 1500 ]; then ok "a long digest with quota lines is at most 1,800 characters ($chars)"; else bad "long digest length" "$chars"; fi
+has "the cap leaves sessions out" "$(printf '%s\n' "$OUT" | tail -1)" "more in the full report"
+has "and keeps the week's line" "$(printf '%s\n' "$OUT" | sed -n 2p)" "quota week 40.5% used"
+has "and the 5-hour window's" "$(printf '%s\n' "$OUT" | sed -n 3p)" "quota 5h 20% used"
+has "needs-you still comes first among the sessions" "$(printf '%s\n' "$OUT" | sed -n 6p)" "- WAITING ON YOU: a made-up session number 0"
+run TEAM_REPORT_NOW="$NOW" BOARD_QUOTA_LOG="$T/no-such.tsv" sh "$R" --config "$T/board.conf" --no-gh --format digest
+is "no log: exit 0" "$RC" 0
+is "no log: the counts are the second line" "$(printf '%s\n' "$OUT" | sed -n 2p)" "$COUNTS"
+hasnt "and there is no quota line" "$OUT" "quota"
 
 echo "team-report: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

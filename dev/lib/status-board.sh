@@ -7,19 +7,41 @@
 #
 # Usage:
 #   status-board.sh [--watch SECONDS] [--digest] [--no-gh] [--plain] [--config FILE]
+#   status-board.sh --quota-alert [--config FILE]
 #     --watch N   redraw every N seconds until Ctrl-C (one write per frame, no flicker)
 #     --digest    plain text of at most 1,500 characters: the NEEDS YOU items and one count
 #                 line per other section, to post with notify.sh:
 #                   status-board.sh --digest | notify.sh send --kind info --key board-digest -
+#     --quota-alert
+#                 for a scheduler: no board. For each plan window that is FAST or CRITICAL, one
+#                 push with the percentage, the pace, the projected end and the reset time:
+#                   notify.sh send --kind needs-you --project quota \
+#                     --key quota-<week|5h>-<reset time, epoch to the minute>-<fast|critical> TEXT
+#                 and what notify.sh answered is printed. With no such window nothing is sent
+#                 or printed. notify.sh keeps the item open, so each state of a window is
+#                 pushed once. Exit 0 either way.
 #     --no-gh     no GitHub calls: the PRS section is skipped
 #     --plain     no colour (also when NO_COLOR is set or the output is not a terminal)
 #     --config    config file (default ${XDG_CONFIG_HOME:-~/.config}/agent-harness/board.conf,
 #                 or STATUS_BOARD_CONF)
 #
+# Under the title, one QUOTA line per plan window that the quota log has a reading for (the
+# week, the 5-hour window):
+#   QUOTA week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset  FAST
+# The pace is over the whole window so far, "last hour" over the log's rows of the last hour,
+# and the state says where the pace leads: ok (the window lasts to its reset), FAST (it runs
+# out before the reset at the whole window's pace), CRITICAL (it runs out within
+# BOARD_QUOTA_CRITICAL_HOURS at either pace, or BOARD_QUOTA_CRITICAL_PCT is used; the line
+# then leads with the pace that says so), STALE (no reading for 30 minutes: the last one and
+# its age). A pace needs 10 minutes behind it; before that the window is ok. A window whose
+# reset time has passed is shown as reset, at 0%. The log is written by a status line script;
+# with no log there is no line.
+#
 # Sections. One whose source is absent is one "skipped" line, never an error.
 #   NEEDS YOU       open items of the attention file (notify.sh), targets parked in a
-#                   project's scarce-run ledger, and PRs that are ready (not draft) with green
-#                   checks. Oldest first.
+#                   project's scarce-run ledger, PRs that are ready (not draft) with green
+#                   checks, and a plan window that is FAST or CRITICAL (the items that
+#                   --quota-alert opened are not listed beside it). Oldest first.
 #   RUNNING         Scarce launches not yet closed. Agent sessions: every session in the live
 #                   registry (BOARD_SESSIONS_DIR) whose process is alive, and every session
 #                   whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes,
@@ -49,6 +71,11 @@
 #   BOARD_GH_CACHE_SEC        seconds a gh answer is reused (120)
 #   BOARD_HANDOFF_GLOB        handoff docs, relative to a project root
 #                             (dev/notes/next-session-priorities-*.md)
+#   BOARD_QUOTA_LOG           the quota log: a TSV with the header epoch, five_hour_pct,
+#                             five_hour_resets, seven_day_pct, seven_day_resets (default
+#                             ${XDG_STATE_HOME:-~/.local/state}/agent-harness/quota-log.tsv)
+#   BOARD_QUOTA_CRITICAL_HOURS  CRITICAL when a window runs out within this many hours (12)
+#   BOARD_QUOTA_CRITICAL_PCT    CRITICAL at this percentage used (90)
 #
 # Scarce-run ledger of a project, found as dev/lib/scarce-run.sh finds it: SCARCE_LEDGER from
 # its dev/scarce-run.conf (or the file SCARCE_RUN_CONF names; a linked worktree falls back to
@@ -56,9 +83,11 @@
 # worktree's folder name>/scarce-runs.tsv.
 #
 # Other environment: GH (the gh executable, default gh), HANDOFF_TZ (the zone that defines
-# "today" for handoff age, default UTC), STATUS_BOARD_NOW (epoch seconds, for tests).
+# "today" for handoff age, default UTC), STATUS_BOARD_NOTIFY (the notify.sh that --quota-alert
+# posts with, default the one beside this script), STATUS_BOARD_NOW (epoch seconds, for tests).
 #
-# The config, the session reader and the ledger's location are in dev/lib/agent-sessions.sh,
+# The config, the session reader, the quota reader and the ledger's location are in
+# dev/lib/agent-sessions.sh,
 # which this script sources and dev/lib/team-report.sh shares.
 #
 # Needs python3. git and gh are optional: what needs a missing one is skipped with a reason.
@@ -72,6 +101,8 @@ LIB=$(dirname "$0")/agent-sessions.sh
 # shellcheck source=dev/lib/agent-sessions.sh
 . "$LIB"
 agent_sessions_conf status-board "" "$@"
+STATUS_BOARD_NOTIFY=${STATUS_BOARD_NOTIFY:-$(dirname "$0")/notify.sh}
+export STATUS_BOARD_NOTIFY
 
 command -v python3 >/dev/null 2>&1 || { echo "status-board: python3 not found" >&2; exit 1; }
 
@@ -256,8 +287,15 @@ def gather(opts, now):
     if items is None:
         board["unchecked"].append("no attention file yet")
     for item in items or []:
+        if item.get("key", "").startswith("quota-"):
+            continue    # opened by --quota-alert: the window's line below says where it stands now
         board["needs"].append({"age": since(now, item.get("time")), "tag": "ask", "key": item.get("key", ""),
                                "project": item.get("project") or "-", "text": item.get("text", "")})
+    board["quota"] = quota_windows(now)
+    for window in board["quota"]:
+        if window["state"] in ("fast", "critical"):
+            board["needs"].append({"age": window["age"], "tag": "quota", "key": "", "project": "plan",
+                                   "text": quota_brief(window, now)})
 
     for project in live:
         state = ledger_state(ledger_path(project["root"]))
@@ -364,6 +402,9 @@ def screen(board, opts, now):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now))
     every = "   every %ds, Ctrl-C to leave" % opts.watch if opts.watch else ""
     add("STATUS BOARD   %s   %d project(s)%s" % (stamp, len(board["projects"]), every), "title")
+    for window in board["quota"]:
+        if window["state"] != "unknown":
+            add("QUOTA " + quota_line(window, now, WIDTH - len("QUOTA ")), QUOTA_STYLE.get(window["state"], ""))
     add()
 
     needs = board["needs"]
@@ -461,7 +502,8 @@ def screen(board, opts, now):
     return out
 
 
-STYLES = {"title": "1", "head": "1", "hot": "1;31", "dim": "2"}
+STYLES = {"title": "1", "head": "1", "hot": "1;31", "warn": "1;33", "dim": "2"}
+QUOTA_STYLE = {"fast": "warn", "critical": "hot"}
 MARKS = (("OVER", "1;31"), ("STALE", "1;31"), ("ci:fail", "31"), ("ci:ok", "32"), ("ci:run", "33"))
 
 
@@ -482,7 +524,9 @@ def paint(lines, width, colour):
 def digest(board, now):
     """NEEDS YOU and one count line per other section, in at most DIGEST_MAX characters."""
     needs = board["needs"]
-    head = ["status board %s" % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now)), "NEEDS YOU (%d)" % len(needs)]
+    head = ["status board %s" % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))]
+    head += ["quota " + quota_line(window, now) for window in board["quota"] if window["state"] != "unknown"]
+    head.append("NEEDS YOU (%d)" % len(needs))
     items = ["- %s %s %s: %s" % (age(n["age"]), n["tag"], clip(n["project"], 24), clip(n["text"], 140)) for n in needs]
     if board["sessions"] is None:
         sessions = "sessions skipped"
@@ -517,6 +561,30 @@ def digest(board, now):
 
 def clock():
     return float(os.environ["STATUS_BOARD_NOW"]) if os.environ.get("STATUS_BOARD_NOW") else time.time()
+
+
+def quota_alert(now):
+    """One needs-you push per plan window that is fast or critical. The key names the window, its
+    reset time (to the minute) and the state, and notify.sh keeps the item open, so each state
+    of a window is pushed once."""
+    notify = os.environ.get("STATUS_BOARD_NOTIFY") or ""
+    for window in quota_windows(now):
+        if window["state"] not in ("fast", "critical"):
+            continue
+        if not os.path.isfile(notify):
+            print("status-board: not sent, no notify.sh beside this script")
+            continue
+        times = ["%s %s" % (word, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(window[key])).strip())
+                 for word, key in (("out", "out"), ("resets", "resets")) if window[key] is not None]
+        text = "; ".join(part for part in (quota_brief(window, now), ", ".join(quota_paces(window)), ", ".join(times))
+                         if part)
+        key = "quota-%s-%d-%s" % (window["name"], round(window["resets"] / 60.0) * 60, window["state"])
+        code, out, err = run(["sh", notify, "send", "--kind", "needs-you", "--project", "quota", "--key", key, text],
+                             timeout=60)
+        said = [clean(line) for line in (out + err).splitlines() if line.strip()]
+        print("\n".join(said) if said else "status-board: notify.sh said nothing (%s)"
+              % ("exit %d" % code if code is not None else "it did not run"))
+    return 0
 
 
 def frame(opts, colour, rows=None):
@@ -558,6 +626,8 @@ def main():
                     description="One screen: what needs you, what is running, where each PR stands.")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="redraw every SECONDS until Ctrl-C")
     parser.add_argument("--digest", action="store_true", help="short plain text to post with notify.sh")
+    parser.add_argument("--quota-alert", action="store_true",
+                        help="no board: push a plan window that is FAST or CRITICAL through notify.sh")
     parser.add_argument("--no-gh", action="store_true", help="no GitHub calls; the PRS section is skipped")
     parser.add_argument("--plain", action="store_true", help="no colour")
     parser.add_argument("--config", metavar="FILE", help="config file (a sourced shell file)")
@@ -566,12 +636,17 @@ def main():
         parser.error("--watch needs a whole number of seconds, 1 or more")
     if opts.watch and opts.digest:
         parser.error("--watch and --digest do not go together")
-    for name in ("BOARD_SESSION_WINDOW_MIN", "BOARD_CONTEXT_BUDGET", "BOARD_GH_CACHE_SEC"):
+    if opts.quota_alert and (opts.watch or opts.digest):
+        parser.error("--quota-alert goes with neither --watch nor --digest")
+    for name in ("BOARD_SESSION_WINDOW_MIN", "BOARD_CONTEXT_BUDGET", "BOARD_GH_CACHE_SEC",
+                 "BOARD_QUOTA_CRITICAL_HOURS", "BOARD_QUOTA_CRITICAL_PCT"):
         int_setting(name, 0)
     os.environ.update({"GIT_OPTIONAL_LOCKS": "0", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"})
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     colour = sys.stdout.isatty() and not opts.plain and not os.environ.get("NO_COLOR")
+    if opts.quota_alert:
+        return quota_alert(clock())
     if opts.digest:
         now = clock()
         print(digest(gather(opts, now), now))

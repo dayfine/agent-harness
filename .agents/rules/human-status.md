@@ -9,7 +9,8 @@ tell from any one of them what is waiting. Two scripts answer that. Neither
 spends agent tokens.
 
 - **Pull: `dev/lib/status-board.sh`.** One screen: what needs the human, what
-  is running, where each PR stands. It reads files, `git` and `gh`.
+  is running, where each PR stands, and how fast the plan's usage windows are
+  being used. It reads files, `git` and `gh`.
 - **Push: `dev/lib/notify.sh`.** One message to the phone or the desktop,
   kept in an attention file that the board lists until it is resolved.
 

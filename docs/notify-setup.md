@@ -99,6 +99,10 @@ Commands below are run from the repo root.
    The scheduler runs it as you, so it needs the webhook file and, for the PR
    counts, `gh` on its `PATH` and logged in.
 
+   For the plan's usage windows, have it also run `sh dev/lib/status-board.sh --quota-alert`
+   every 10 minutes: one `needs-you` push when a window is set to run out before its reset,
+   once per window and state, and nothing otherwise (it needs the quota log, `BOARD_QUOTA_LOG`).
+
 7. **Optional: a team report twice a day.** `team-report.sh` gives each live
    session a block: its goal, what it has to show for the last 24 hours, what
    it cost, and a verdict (waiting on you, stale, idle-burn, spinning, on

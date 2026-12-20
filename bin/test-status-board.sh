@@ -1,7 +1,7 @@
 #!/bin/sh
-# Tests for dev/lib/status-board.sh. Offline: made-up transcripts, a made-up session registry
-# and ledger, and a fake gh that records its arguments. HOME and the XDG folders point into a
-# temp dir, and the clock is fixed, so ages are exact.
+# Tests for dev/lib/status-board.sh. Offline: made-up transcripts, a made-up session registry,
+# ledger and quota log, a fake gh and a fake notify.sh that record their arguments. HOME and
+# the XDG folders point into a temp dir, and the clock is fixed, so ages are exact.
 # Run with: sh bin/test-status-board.sh
 set -eu
 
@@ -27,6 +27,7 @@ is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"
 
 unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
   BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF STATUS_BOARD_NOW \
+  BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT STATUS_BOARD_NOTIFY \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
   SCARCE_RUN_CONF SCARCE_LEDGER GH HANDOFF_TZ NO_COLOR CLAUDE_CONFIG_DIR FAKE_GH_FAIL
 mkdir -p "$T/home" "$T/config" "$T/state/agent-harness/beta" "$T/bin" "$T/fake" "$T/sessions"
@@ -393,6 +394,177 @@ has "a narrow terminal gets narrower lines" "$facts" " widest=79 "
 has "a short terminal gets a cut frame that says so" "$facts" " cut=1"
 facts=$(on_terminal 1 STATUS_BOARD_NOW="$NOW" COLUMNS=140 LINES=200 sh "$B" --config "$T/board.conf" --no-gh --plain)
 has "--plain turns colour off, and a single frame exits 0" "$facts" "exit=0 clear=0 home=0 erase_line=0 erase_below=0 colour=0 "
+
+echo "status-board: plan quota"
+# quota_log ROW...: write the quota log. A row is "AGO 5H_PCT 5H_RESETS WEEK_PCT WEEK_RESETS":
+# seconds before NOW, then each window's percentage and its reset time in seconds after NOW.
+# "-" is an empty field.
+quota_log() {
+  printf 'epoch\tfive_hour_pct\tfive_hour_resets\tseven_day_pct\tseven_day_resets\n' > "$T/quota.tsv"
+  printf '%s\n' "$@" | awk -v now="$NOW" '
+    function at(x) { return x == "-" ? "" : sprintf("%d", now + x) }
+    function pct(x) { return x == "-" ? "" : x }
+    { printf "%d\t%s\t%s\t%s\t%s\n", now - $1, pct($2), at($3), pct($4), at($5) }' >> "$T/quota.tsv"
+}
+cat > "$T/bin/notify" <<'EOF'
+#!/bin/sh
+# Fake notify.sh: keeps the arguments of each call, and answers as the real one does.
+printf '%s\n' "$*" >> "$FAKE/notify.calls"
+echo "notify: sent by a made-up sink"
+EOF
+chmod +x "$T/bin/notify"
+# quota [VAR=value ...]: the board with the made-up log, the fake notify.sh and the options
+# in QUOTA_OPTS
+quota() {
+  # shellcheck disable=SC2086  # QUOTA_OPTS is zero or more options
+  run TZ=UTC STATUS_BOARD_NOW="$NOW" BOARD_QUOTA_LOG="$T/quota.tsv" STATUS_BOARD_NOTIFY="$T/bin/notify" \
+    "$@" sh "$B" --config "$T/board.conf" --no-gh $QUOTA_OPTS
+}
+QUOTA_OPTS=""
+second() { printf '%s\n' "$OUT" | sed -n 2p; }
+sent() { if [ -f "$FAKE/notify.calls" ]; then wc -l < "$FAKE/notify.calls" | tr -d ' '; else echo 0; fi; }
+
+# By hand. The week (604,800 s) started 30,240 s = 8.4 h ago, which is 5% of it, and resets in
+# 574,560 s. 21% is used: 21 / 8.4 = 2.5%/h over the window. An hour ago it was 17%: 4.0%/h
+# over the last hour. The other 79% take 79 / 2.5 = 31.6 h = 113,760 s at the window's pace,
+# and that is 574,560 - 113,760 = 460,800 s = 5.33 days before the reset. 31.6 h is more than
+# the 12 of CRITICAL, and so is the 19.75 h of the last hour's pace: FAST.
+BY_HAND="QUOTA week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset  FAST"
+quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+quota
+is "exit 0" "$RC" 0
+is "fast: used, elapsed, both paces, the projected end and its distance from the reset" "$(second)" "$BY_HAND"
+hasnt "a window whose fields are empty has no line" "$OUT" "QUOTA 5h"
+has "a fast window is under NEEDS YOU" "$(line 'quota  plan')" "week FAST: 21% used, out in ~32h, 5d before reset"
+quota BOARD_QUOTA_CRITICAL_HOURS=24
+# 79 / 4.0 = 19.75 h at the last hour's pace: the sooner of the two ends is the one that counts.
+has "BOARD_QUOTA_CRITICAL_HOURS moves the line between fast and critical" "$(second)" "last hour 4.0%/h: out in ~20h, 6d before reset  CRITICAL"
+printf 'not a number\tx\ty\tz\tw\n\n%s\t\t\t99\t%s\n' "$((NOW + 60))" "$((NOW + 574560))" >> "$T/quota.tsv"
+quota
+is "a row that is no reading and a row later than now are passed over" "$(second)" "$BY_HAND"
+
+# Half of each window has passed. Week: 40.5% in 84 h is 0.48%/h, the rest would take 123 h and
+# the reset is in 84 h. 5-hour window: 20% in 2.5 h is 8%/h, the rest 10 h, the reset in 2.5 h.
+quota_log "1200 18 9000 39.5 302400" "0 20 9000 40.5 302400"
+quota
+is "ok: the pace lasts to the reset" "$(second)" \
+  "QUOTA week 40.5% used, 50% elapsed, pace 0.5%/h (last hour 3.0%/h): lasts to the reset in 4d  ok"
+is "the 5-hour window is the next line" "$(printf '%s\n' "$OUT" | sed -n 3p)" \
+  "QUOTA 5h 20% used, 50% elapsed, pace 8.0%/h (last hour 6.0%/h): lasts to the reset in 2h30m  ok"
+hasnt "an ok window is not under NEEDS YOU" "$OUT" "quota  plan"
+
+# The window's pace lasts, but 3% in the last half hour is 6%/h: the other 60% in 10 h.
+quota_log "1800 - - 37 302400" "0 - - 40 302400"
+quota
+is "critical: out within 12 h at the last hour's pace, which the line then leads with" "$(second)" \
+  "QUOTA week 40% used, 50% elapsed, last hour 6.0%/h: out in ~10h, 3d before reset  CRITICAL"
+has "a critical window is under NEEDS YOU" "$(line 'quota  plan')" "week CRITICAL: 40% used, out in ~10h, 3d before reset"
+is "no quota line is wider than 100 columns" "$(printf '%s\n' "$OUT" | grep '^QUOTA' | awk 'length($0) > 100' | wc -l | tr -d ' ')" 0
+QUOTA_OPTS=--digest
+quota
+is "where there is room, the other pace is in the line too" "$(second)" \
+  "quota week 40% used, 50% elapsed, last hour 6.0%/h (window 0.5%/h): out in ~10h, 3d before reset  CRITICAL"
+QUOTA_OPTS=""
+quota_log "0 - - 92 30240"
+quota
+is "critical: 90% used, whatever the pace" "$(second)" "QUOTA week 92% used, 95% elapsed, pace 0.6%/h: lasts to the reset in 8h24m  CRITICAL"
+quota BOARD_QUOTA_CRITICAL_PCT=95
+has "BOARD_QUOTA_CRITICAL_PCT moves that" "$(second)" "lasts to the reset in 8h24m  ok"
+quota BOARD_QUOTA_CRITICAL_PCT=most
+is "a threshold that is no number is a usage error" "$RC" 4
+
+quota_log "2700 - - 21 574560"
+quota
+is "stale: the last reading and its age, no projection" "$(second)" "QUOTA week 21% used 45m ago, no newer reading  STALE"
+hasnt "a stale window is not under NEEDS YOU" "$OUT" "quota  plan"
+quota_log "1800 - - 21 574560"
+quota
+has "a reading of 30 minutes ago is still projected" "$(second)" "FAST"
+
+quota_log "600 85 -300 - -"
+quota
+is "a window whose reset time has passed is shown as reset" "$(second)" \
+  "QUOTA 5h 0% used: the window reset 5m ago, no reading since (last 85%, 10m ago)"
+# The week reset 20 minutes ago: the row at 96% belongs to the window before, and the last
+# hour's pace is the 1% of the 15 minutes between the two rows of this one.
+quota_log "2400 - - 96 -1200" "900 - - 0 603600" "0 - - 1 603600"
+quota
+is "a reset between rows: only the rows of this window count" "$(second)" \
+  "QUOTA week 1% used, 0% elapsed, pace 3.0%/h (last hour 4.0%/h): out in ~33h, 6d before reset  FAST"
+quota_log "0 - - 1 604500"
+quota
+is "a window under 10 minutes old has no pace and is ok" "$(second)" "QUOTA week 1% used, 0% elapsed: no pace yet, resets in 7d  ok"
+
+quota_log
+quota
+hasnt "a log with no reading: no line" "$OUT" "QUOTA"
+rm -f "$T/quota.tsv"
+quota
+is "no log: exit 0" "$RC" 0
+hasnt "and no line" "$OUT" "QUOTA"
+is "the title is followed by the empty line" "$(second)" ""
+
+quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+QUOTA_OPTS=--digest
+quota
+is "the digest has the line under its title" "$(second)" "quota week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset  FAST"
+needs() { printf '%s\n' "$OUT" | sed -n 's/^NEEDS YOU (\([0-9]*\))$/\1/p'; }
+with_fast=$(needs)
+quota_log "0 - - 40 302400"
+quota
+is "and counts the window among the needs" "$with_fast" "$(($(needs) + 1))"
+quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+
+echo "status-board: --quota-alert"
+QUOTA_OPTS=--quota-alert
+quota
+is "fast: exit 0" "$RC" 0
+is "fast: one push, keyed by the window, its reset time and the state" "$(cat "$FAKE/notify.calls")" \
+  "send --kind needs-you --project quota --key quota-week-$((NOW + 574560))-fast week FAST: 21% used, out in ~32h, 5d before reset; pace 2.5%/h, last hour 4.0%/h; out 2026-01-13 19:36 UTC, resets 2026-01-19 03:36 UTC"
+is "what notify.sh answered is printed" "$OUT" "notify: sent by a made-up sink"
+rm -f "$FAKE/notify.calls"
+quota_log "1800 - - 37 302400" "0 - - 40 302400"
+quota
+is "critical: one push with its own key" "$(cat "$FAKE/notify.calls")" \
+  "send --kind needs-you --project quota --key quota-week-$((NOW + 302400))-critical week CRITICAL: 40% used, out in ~10h, 3d before reset; last hour 6.0%/h, window 0.5%/h; out 2026-01-12 22:00 UTC, resets 2026-01-16 00:00 UTC"
+rm -f "$FAKE/notify.calls"
+# The 5-hour window: 60% in 8,990 s is 24%/h, so the other 40% take 1 h 39 m and the reset is in
+# 2 h 30 m. Its reset time is 10 s past a minute, and the key has it to the minute.
+quota_log "0 60 9010 21 574560"
+quota
+is "two windows, two pushes" "$(sent)" 2
+has "the week first" "$(sed -n 1p "$FAKE/notify.calls")" "--key quota-week-$((NOW + 574560))-fast week FAST"
+has "the 5-hour window has its key" "$(sed -n 2p "$FAKE/notify.calls")" "--key quota-5h-$((NOW + 9000))-critical 5h CRITICAL: 60% used, out in ~1h39m, 50m before reset"
+rm -f "$FAKE/notify.calls"
+quota_log "1200 18 9000 39.5 302400" "0 20 9000 40.5 302400"
+quota
+is "ok: nothing printed" "$OUT$ERR" ""
+is "ok: exit 0" "$RC" 0
+quota_log "2700 - - 21 574560"
+quota
+is "stale: nothing printed" "$OUT$ERR" ""
+rm -f "$T/quota.tsv"
+quota
+is "no log: nothing printed" "$OUT$ERR" ""
+is "no log: exit 0" "$RC" 0
+is "and nothing was sent in the three" "$(sent)" 0
+quota_log "0 - - 21 574560"
+quota STATUS_BOARD_NOTIFY="$T/no-such-notify"
+is "a missing notify.sh is said, and is not a failure" "$RC: $OUT" "0: status-board: not sent, no notify.sh beside this script"
+QUOTA_OPTS="--quota-alert --digest"
+quota
+is "--quota-alert with --digest" "$RC" 4
+# Through the real notify.sh: the item it opens stops a second push, and the board shows the
+# window's own line in place of that item.
+QUOTA_OPTS=--quota-alert
+quota STATUS_BOARD_NOTIFY="$N" NOTIFY_NOW="$NOW"
+has "the real notify.sh records the push" "$(grep -c "quota-week-$((NOW + 574560))-fast" "$T/state/agent-harness/attention.tsv")" 2
+quota STATUS_BOARD_NOTIFY="$N" NOTIFY_NOW="$((NOW + 600))"
+has "a second run is suppressed by the key" "$OUT" "suppressed, this key already has an open item (quota-week-$((NOW + 574560))-fast)"
+QUOTA_OPTS=""
+quota
+hasnt "the board does not list the alert's item" "$OUT" "[quota-week-"
+is "and has the window once under NEEDS YOU" "$(printf '%s\n' "$OUT" | grep -c 'week FAST: 21% used')" 1
 
 echo "status-board: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

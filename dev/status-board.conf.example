@@ -36,9 +36,21 @@ $HOME/src/beta
 # YYYY-MM-DD in its file name (the rule of dev/lib/session-brief.sh).
 #BOARD_HANDOFF_GLOB="dev/notes/next-session-priorities-*.md"
 
+# The plan's usage windows: the QUOTA lines of the board and of the report, and
+# "status-board.sh --quota-alert". The log is a TSV that a status line script appends to, about
+# one row a minute, with the header epoch, five_hour_pct, five_hour_resets, seven_day_pct,
+# seven_day_resets (percentages 0-100, reset times in epoch seconds, a field may be empty).
+#BOARD_QUOTA_LOG="$HOME/.local/state/agent-harness/quota-log.tsv"
+
+# A window is CRITICAL when it is projected to run out within this many hours, or when this
+# percentage of it is used.
+#BOARD_QUOTA_CRITICAL_HOURS=12
+#BOARD_QUOTA_CRITICAL_PCT=90
+
 # ---- dev/lib/team-report.sh ----
-# The report reads the session folders, BOARD_SESSION_WINDOW_MIN, BOARD_CONTEXT_BUDGET and
-# BOARD_GH_CACHE_SEC above, and the thresholds of its verdicts below.
+# The report reads the session folders, BOARD_SESSION_WINDOW_MIN, BOARD_CONTEXT_BUDGET,
+# BOARD_GH_CACHE_SEC and the BOARD_QUOTA_ variables above, and the thresholds of its verdicts
+# below.
 
 # stale: a busy session that has written nothing for this many minutes.
 #REPORT_STALE_MIN=60

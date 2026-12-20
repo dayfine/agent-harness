@@ -15,6 +15,10 @@
 #                 digest (at most 1,800 characters: the header, one or two lines per session
 #                 and one line that names the quiet ones; what does not fit is left out by
 #                 whole lines, the least urgent first, and counted)
+#                 The header of each format has the board's QUOTA line for each plan window
+#                 with a reading (status-board.sh says how to read it): how much is used, the
+#                 pace, and when it runs out. In the digest it comes second and is never
+#                 left out.
 #     --send      also post the digest:
 #                   notify.sh send --kind info --project team --key team-report-<date>-<am|pm> -
 #                 with the text on stdin, and print what notify.sh answered
@@ -73,8 +77,8 @@
 #
 # Config: the board's file and variables (dev/status-board.conf.example), of which this
 # script reads BOARD_TRANSCRIPTS_DIR, BOARD_SESSIONS_DIR, BOARD_SESSION_WINDOW_MIN,
-# BOARD_CONTEXT_BUDGET and BOARD_GH_CACHE_SEC, and its own. A variable set in the environment
-# wins over the file.
+# BOARD_CONTEXT_BUDGET, BOARD_GH_CACHE_SEC and the three BOARD_QUOTA_ variables, and its own.
+# A variable set in the environment wins over the file.
 #   REPORT_STALE_MIN        60
 #   REPORT_IDLE_WAKES       6
 #   REPORT_IDLE_SHARE       80
@@ -657,6 +661,7 @@ def judge(report, rule, start):
 def gather(opts, now):
     """Everything the report says, read once."""
     start, rule, notes = now - opts.hours * 3600, rules(), []
+    quota = [window for window in quota_windows(now) if window["state"] != "unknown"]
     transcripts, sessions_dir = session_dirs()
     registry = live_registry(sessions_dir)
     mains, subs, found = session_files(transcripts)
@@ -706,6 +711,7 @@ def gather(opts, now):
                                 -r["cost"]["tokens"], r["name"]))
     waste = max(reports, key=lambda r: r["cost"]["idle_tokens"]) if reports else None
     return {"now": now, "hours": opts.hours, "start": start, "budget": rule["budget"], "reports": reports, "notes": notes,
+            "quota": quota,
             "waste": waste if waste and waste["cost"]["idle_tokens"] else None,
             "calls": sum(r["cost"]["calls"] for r in reports), "tokens": sum(r["cost"]["tokens"] for r in reports)}
 
@@ -846,6 +852,7 @@ def field(label, value, most=2):
 
 def as_text(team):
     out = [clip("TEAM REPORT   %s   last %gh   %d session(s)" % (stamp(team["now"]), team["hours"], len(team["reports"])), WIDTH)]
+    out += ["QUOTA " + quota_line(window, team["now"], WIDTH - len("QUOTA ")) for window in team["quota"]]
     out += field("verdicts", tally(team) or "no session") + field("cost", "%s, %s tokens (input side + output; a cache "
                                                                   "read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])))
     out += field("waste", waste_line(team))
@@ -865,9 +872,10 @@ def as_text(team):
 
 def as_markdown(team):
     out = ["# Team report, %s" % stamp(team["now"]), "",
-           "Last %g hours, %d session(s): %s." % (team["hours"], len(team["reports"]), tally(team) or "none"), "",
-           "- Cost: %s, %s tokens (input side + output; a cache read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])),
-           "- Largest waste: %s" % waste_line(team)]
+           "Last %g hours, %d session(s): %s." % (team["hours"], len(team["reports"]), tally(team) or "none"), ""]
+    out += ["- Quota: %s" % tidy(quota_line(window, team["now"])) for window in team["quota"]]
+    out += ["- Cost: %s, %s tokens (input side + output; a cache read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])),
+            "- Largest waste: %s" % waste_line(team)]
     for report in team["reports"]:
         label, said = said_line(report)
         out += ["", "## %s: %s" % (tag(report), tidy(report["name"])), "",
@@ -892,11 +900,13 @@ def as_markdown(team):
 
 
 def as_digest(team):
-    """The header, two lines per session and one line that names the quiet ones, in at most
-    DIGEST_MAX characters. What does not fit goes by whole lines, from the bottom: first the
-    second lines (but never what a session needs from the human), then sessions."""
-    head = [cut("team report %s, last %gh: %d session(s)" % (stamp(team["now"]), team["hours"], len(team["reports"])), DIGEST_LINE),
-            cut(tally(team) or "no session", DIGEST_LINE),
+    """The header (the plan's quota second), two lines per session and one line that names the
+    quiet ones, in at most DIGEST_MAX characters. What does not fit goes by whole lines, from
+    the bottom: first the second lines (but never what a session needs from the human), then
+    sessions. The header stays."""
+    head = [cut("team report %s, last %gh: %d session(s)" % (stamp(team["now"]), team["hours"], len(team["reports"])), DIGEST_LINE)]
+    head += [cut("quota " + quota_line(window, team["now"]), DIGEST_LINE) for window in team["quota"]]
+    head += [cut(tally(team) or "no session", DIGEST_LINE),
             cut("%s, %s tokens; waste: %s" % (some(team["calls"], "call"), volume(team["tokens"]), waste_line(team)), DIGEST_LINE)]
     quiet = [report for report in team["reports"] if report["verdict"] == "quiet"]
     blocks = []

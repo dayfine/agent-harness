@@ -28,6 +28,9 @@
 #         commands   run, git, read_tsv
 #         ledger     main_worktree, scarce_conf, scarce_settings, ledger_path: where
 #                    dev/lib/scarce-run.sh keeps a project's config and ledger
+#         quota      quota_windows: the plan's week and 5-hour windows from the quota log, each
+#                    with its pace, its projected end and a state; quota_line, quota_brief,
+#                    quota_paces: the same window in words
 #         sessions   live_registry, session_files, session_row, subagent_row, running_sessions:
 #                    the live registry and the last 256 KB of each transcript; toplevel,
 #                    repo_name: the project a session works in;
@@ -37,12 +40,14 @@
 # The board's variables (dev/status-board.conf.example says what each is for):
 #   BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
 #   BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB
+#   BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT
 #
 # The registry and transcript formats are not a documented interface and may change: every
 # field is read as optional.
 
 BOARD_VARS="BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
-BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB"
+BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB
+BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT"
 
 agent_sessions_conf() {
   prog=$1
@@ -290,6 +295,169 @@ def ledger_path(root, ledger=None):
     if ledger:
         return os.path.join(root, os.path.expanduser(ledger))
     return os.path.join(STATE_DIR, os.path.basename(main_worktree(root)), "scarce-runs.tsv")
+
+
+# ---------- plan quota ----------
+# The plan's two usage windows, read from the log a status line script appends to, about one
+# row a minute while a session is open. A TSV with the header
+#   epoch  five_hour_pct  five_hour_resets  seven_day_pct  seven_day_resets
+# Percentages are 0-100, reset times are epoch seconds, and any field may be empty.
+# quota_windows() is the one place that turns the log into a pace and a state; quota_line(),
+# quota_brief() and quota_paces() are its words on the board, in the report and in an alert.
+
+QUOTA_WINDOWS = (("week", "seven_day", 7 * 86400), ("5h", "five_hour", 5 * 3600))
+QUOTA_TAIL = 64 * 1024      # bytes read from the log's end: about a day of rows
+QUOTA_STALE = 30 * 60       # a newest reading older than this is shown with its age, not projected
+QUOTA_RECENT = 3600         # the recent pace is over the rows of the hour before the newest
+QUOTA_SPAN = 600            # a pace needs this much time behind it: two rows this far apart for the
+                            # recent one, a reading this long after the window's start for the other
+QUOTA_SAME_RESET = 60       # reset times this close are one window
+QUOTA_MARK = {"ok": "ok", "fast": "FAST", "critical": "CRITICAL", "stale": "STALE"}
+
+
+def quota_number(text):
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if value == value and abs(value) != float("inf") else None
+
+
+def quota_rows(path, now):
+    """The log's last rows up to now, oldest first, as {column: number or None}; [] with no log."""
+    try:
+        with open(path, "rb") as f:
+            header = [name.strip() for name in f.readline().decode("utf-8-sig", "replace").split("\t")]
+            f.seek(max(0, f.seek(0, os.SEEK_END) - QUOTA_TAIL))
+            f.readline()    # the header, or the rest of a row that the seek cut
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    rows = [dict(zip(header, (quota_number(value) for value in line.split("\t")))) for line in lines]
+    return sorted((row for row in rows if row.get("epoch") is not None and row["epoch"] <= now),
+                  key=lambda row: row["epoch"])
+
+
+def quota_window(name, kind, length, rows, now, critical_hours, critical_pct):
+    """One window from its newest reading; quota_windows() says what the keys are."""
+    points = [(row["epoch"], row[kind + "_pct"], row[kind + "_resets"]) for row in rows
+              if row.get(kind + "_pct") is not None and row.get(kind + "_resets") is not None]
+    window = {"name": name, "state": "unknown", "length": length}
+    if not points:
+        return window
+    read, used, resets = points[-1]
+    start = resets - length
+    window.update(used=used, resets=resets, start=start, read=read, age=now - read, reset=resets <= now,
+                  elapsed=min(1.0, max(0.0, (now - start) / length)), pace=None, recent=None, end=None,
+                  recent_end=None, out=None, by="window")
+    if window["reset"]:
+        window.update(state="ok", last=used, used=0.0)
+        return window
+    if now - read > QUOTA_STALE:
+        window["state"] = "stale"
+        return window
+    if read - start >= QUOTA_SPAN:
+        window["pace"] = used / ((read - start) / 3600.0)
+    # The recent pace is measured inside this window only: a row from before a reset is left out.
+    first = next(p for p in points if p[0] >= read - QUOTA_RECENT and abs(p[2] - resets) <= QUOTA_SAME_RESET)
+    if read - first[0] >= QUOTA_SPAN:
+        window["recent"] = max(0.0, used - first[1]) / ((read - first[0]) / 3600.0)
+    for pace, end in (("pace", "end"), ("recent", "recent_end")):
+        if window[pace]:
+            window[end] = read + max(0.0, 100.0 - used) / window[pace] * 3600.0
+    early = sorted((window[end], by) for end, by in (("end", "window"), ("recent_end", "recent"))
+                   if window[end] is not None and window[end] < resets)
+    if used >= critical_pct or (early and early[0][0] - now <= critical_hours * 3600):
+        window["state"] = "critical"
+        if early:
+            window["out"], window["by"] = early[0]
+    elif window["end"] is not None and window["end"] < resets:
+        window["state"], window["out"] = "fast", window["end"]
+    else:
+        window["state"] = "ok"
+    return window
+
+
+def quota_windows(now):
+    """The plan's windows, the week first, each a dict with name, length (seconds) and state:
+      unknown   no log, or no row with this window's percentage and reset time: no other key
+      stale     the newest reading is older than QUOTA_STALE: the reading, no pace
+      ok        at the pace of the whole window so far, 100% comes at or after the reset; also a
+                window whose reset time has passed (reset is True, used is 0, last is what the
+                reading said)
+      fast      at that pace, 100% comes before the reset
+      critical  100% comes within BOARD_QUOTA_CRITICAL_HOURS (12) and before the reset, at
+                that pace or at the last hour's; or used is at or above BOARD_QUOTA_CRITICAL_PCT (90)
+    With a reading: used (percent), resets and start (epoch; start is resets - length), read
+    (when the reading was logged) and age, elapsed (the share of the window that has passed,
+    0-1), pace and recent (percent per hour over the whole window so far, and over the rows of
+    the last hour; each needs QUOTA_SPAN behind it and is None before that), end and
+    recent_end (when 100% comes at each pace; None when never), and out with by: the projected
+    end that decides the state when it is before the reset, and the pace it comes from
+    (window or recent)."""
+    path = os.path.expanduser(setting("BOARD_QUOTA_LOG", os.path.join(STATE_DIR, "quota-log.tsv")))
+    hours, pct = int_setting("BOARD_QUOTA_CRITICAL_HOURS", 12), int_setting("BOARD_QUOTA_CRITICAL_PCT", 90)
+    rows = quota_rows(path, now)
+    return [quota_window(name, kind, length, rows, now, hours, pct) for name, kind, length in QUOTA_WINDOWS]
+
+
+def about(seconds):
+    """A projected span, no finer than it is known: 45m, 3h20m, 22h, 6d."""
+    s = max(0, int(seconds))
+    if s < 3600:
+        return "%dm" % (s // 60)
+    if s < 10 * 3600:
+        return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+    return "%dh" % (s / 3600.0 + 0.5) if s < 2 * 86400 else "%dd" % (s / 86400.0 + 0.5)
+
+
+def percent(value):
+    return ("%.1f" % value).rstrip("0").rstrip(".") + "%"
+
+
+def quota_paces(window):
+    """The paces that are known, the one behind the projection first: 'pace 2.5%/h', 'last hour 4.0%/h'."""
+    order = (("pace", "pace"), ("last hour", "recent"))
+    if window["by"] == "recent":
+        order = (("last hour", "recent"), ("window", "pace"))
+    return ["%s %s%%/h" % (label, ("%.1f" if window[key] < 10 else "%.0f") % window[key])
+            for label, key in order if window[key] is not None]
+
+
+def quota_outlook(window, now):
+    left = about(window["resets"] - now)
+    if window["used"] >= 100:
+        return "used up, resets in %s" % left
+    if window["out"] is None:
+        known = window["pace"] is not None or window["recent"] is not None
+        return ("lasts to the reset in %s" if known else "no pace yet, resets in %s") % left
+    return "out in ~%s, %s before reset" % (about(window["out"] - now), about(window["resets"] - window["out"]))
+
+
+def quota_line(window, now, room=1000):
+    """One window as one line with its state last, for example
+    'week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset  FAST'.
+    The second pace is left out when the line would be wider than room. None with no reading."""
+    if window["state"] == "unknown":
+        return None
+    name = window["name"]
+    if window["reset"]:
+        return "%s 0%% used: the window reset %s ago, no reading since (last %s, %s ago)" % (
+            name, age(now - window["resets"]), percent(window["last"]), age(window["age"]))
+    if window["state"] == "stale":
+        return "%s %s used %s ago, no newer reading  STALE" % (name, percent(window["used"]), age(window["age"]))
+    paces = quota_paces(window)
+    head = "%s %s used, %d%% elapsed%s" % (name, percent(window["used"]), 100 * window["elapsed"] + 0.5,
+                                         ", " + paces[0] if paces else "")
+    tail = ": %s  %s" % (quota_outlook(window, now), QUOTA_MARK[window["state"]])
+    line = head + (" (%s)" % paces[1] if len(paces) > 1 else "") + tail
+    return line if columns(line) <= room else head + tail
+
+
+def quota_brief(window, now):
+    """A fast or critical window in a few words: 'week FAST: 21% used, out in ~32h, 5d before reset'."""
+    return "%s %s: %s used, %s" % (window["name"], QUOTA_MARK[window["state"]], percent(window["used"]),
+                                   quota_outlook(window, now))
 
 
 # ---------- sessions ----------
