@@ -951,6 +951,12 @@ transcript("movd0014-bbbb", 8000, 40, "Began too early")
 transcript("movd0020-dddd", 9000, 3000, "Handed over", then="movd0021-dddd")
 transcript("movd0021-dddd", 3000, 50, "Background half")
 transcript("movd0030-ffff", 9000, 3000, "Nowhere to go")
+# A live process appends lines with no time to the transcript its entry names: no activity.
+transcript("movd0040-gggg", 9000, 7000, "Old after bookkeeping")
+with open(os.path.join(folder, "movd0040-gggg.jsonl"), "a") as f:
+    f.write(json.dumps({"type": "bridge-session", "sessionId": "movd0040-gggg"}) + "\n")
+os.utime(os.path.join(folder, "movd0040-gggg.jsonl"), (NOW - 30, NOW - 30))
+transcript("movd0041-gggg", 6000, 45, "New after bookkeeping")
 EOF
 mkdir -p "$T/sessions-moved"
 # moved_entry <file> <session> <kind> <status> <seconds since its last update> [<data after the JSON>]
@@ -965,6 +971,7 @@ moved_entry c movd0013-cccc interactive busy 20
 moved_entry d movd0020-dddd interactive idle 600
 moved_entry e movd0021-dddd bg busy 50
 moved_entry f movd0030-ffff interactive idle 600
+moved_entry g movd0040-gggg bg busy 7100
 printf 'movd0010\tNightly backtest\n' > "$T/moved-names.tsv"
 run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
   REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$R" --config "$T/board.conf" --no-gh
@@ -982,7 +989,8 @@ has "the background entry is kept" "$(block "registry name of movd0021")" "state
 has "with the id it had and the other pid" "$(block "registry name of movd0021")" "was movd0020, also pid $$"
 has "nothing to resolve to: as before" "$(block "registry name of movd0030")" "state     interactive, idle 10m"
 hasnt "and no was" "$(block "registry name of movd0030")" "was movd"
-has "six entries, five sessions" "$(printf '%s\n' "$OUT" | head -1)" "5 session(s)"
+has "a line with no time is no activity" "$(block "New after bookkeeping")" "was movd0040"
+has "seven entries, six sessions" "$(printf '%s\n' "$OUT" | head -1)" "6 session(s)"
 run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
   REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
 has "the board resolves them the same way" "$OUT" "was movd0010"

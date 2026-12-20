@@ -638,6 +638,21 @@ def project_folder(transcripts, mains, session, cwd):
     return os.path.join(transcripts, re.sub(r"[^A-Za-z0-9]", "-", cwd)) if cwd and transcripts else None
 
 
+def last_activity(path, mtime):
+    """When a transcript last had a line with a time. A live process also appends bookkeeping
+    lines with none (bridge-session, cost-state) to the transcript its registry entry names, so
+    the file's mtime alone says nothing of where it works."""
+    try:
+        for raw in tail_lines(path):
+            found = TIMESTAMP.search(raw) if b'"timestamp"' in raw else None
+            when = parse_time(found.group(1).decode("ascii")) if found else None
+            if when is not None:
+                return min(mtime, when)
+    except OSError:
+        pass
+    return mtime
+
+
 def in_doubt(entry, own, now):
     """Why a live entry's session is in doubt: "moved" (no transcript, or none written since the
     entry's last update), "silent" (busy, nothing written for STALE_AFTER); None."""
@@ -656,9 +671,17 @@ def resolve_registry(registry, mains, transcripts, now, named=()):
     the session ids of every registry entry, live or not (registry_named)."""
     if not registry:
         return registry
+    times = {}
+
+    def own(session):
+        """(path, last activity) of a session's transcript; None with none."""
+        if session in mains and session not in times:
+            times[session] = (mains[session][0], last_activity(*mains[session]))
+        return times.get(session)
+
     moved = {}
     for session, entry in registry.items():
-        if not in_doubt(entry, mains.get(session), now):
+        if not in_doubt(entry, own(session), now):
             continue
         current, hops = session, 0
         while current in mains and hops < RESOLVE_HOPS:
@@ -669,20 +692,21 @@ def resolve_registry(registry, mains, transcripts, now, named=()):
         if current != session:
             moved[session] = current
     claimed = set(registry) | set(moved.values()) | set(named)
-    doubtful = [s for s, e in registry.items() if s not in moved and in_doubt(e, mains.get(s), now)]
+    doubtful = [s for s, e in registry.items() if s not in moved and in_doubt(e, own(s), now)]
     doubtful.sort(key=lambda s: -(entry_updated(registry[s]) or 0))
     for session in doubtful:
         entry = registry[session]
         cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) else ""
         folder = project_folder(transcripts, mains, session, cwd)
-        stopped = mains[session][1] - RESOLVE_SLACK if session in mains else None
-        recent = now - STALE_AFTER if in_doubt(entry, mains.get(session), now) == "silent" else 0
-        candidates = sorted(((mtime, other) for other, (path, mtime) in mains.items()
-                             if other not in claimed and mtime > max(entry_updated(entry) or 0, recent)
-                             and (stopped is None or mtime > stopped + RESOLVE_SLACK)
-                             and os.path.dirname(path) == folder),
+        stopped = own(session)[1] - RESOLVE_SLACK if session in mains else None
+        after = max(entry_updated(entry) or 0, now - STALE_AFTER if in_doubt(entry, own(session), now) == "silent" else 0,
+                    stopped + RESOLVE_SLACK if stopped is not None else 0)
+        candidates = sorted(((own(other)[1], other) for other, (path, mtime) in mains.items()
+                             if other not in claimed and mtime > after and os.path.dirname(path) == folder),
                             reverse=True)
-        for _, other in candidates:
+        for written, other in candidates:
+            if written <= after:
+                continue
             began, cwds = transcript_start(mains[other][0])
             if cwd and cwd in cwds and (stopped is None or (began is not None and began >= stopped)):
                 moved[session] = other
