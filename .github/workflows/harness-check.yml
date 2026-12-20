@@ -21,6 +21,9 @@ on:
       - 'dev/lib/status-board.sh'
       - 'bin/test-status-board.sh'
       - 'dev/lib/agent-sessions.sh'
+      - 'dev/lib/agent_sessions.py'
+      - 'dev/lib/status_board.py'
+      - 'dev/lib/team_report.py'
       - 'dev/lib/team-report.sh'
       - 'bin/test-team-report.sh'
 
