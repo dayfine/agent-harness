@@ -28,11 +28,16 @@ is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"
 unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
   BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF STATUS_BOARD_NOW \
   BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT STATUS_BOARD_NOTIFY \
+  BOARD_QUOTA_RUNAWAY_X BOARD_QUOTA_ALERT_FAST \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
   SCARCE_RUN_CONF SCARCE_LEDGER GH HANDOFF_TZ NO_COLOR CLAUDE_CONFIG_DIR FAKE_GH_FAIL
 mkdir -p "$T/home" "$T/config" "$T/state/agent-harness/beta" "$T/bin" "$T/fake" "$T/sessions"
 export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
 export NOTIFY_DESKTOP=0
+# The made-up week below runs at 4%/h in its last hour, which is runaway by default (4 times the
+# even 0.6%/h); the tests of the other states set the bar out of reach, and the runaway tests
+# set it back.
+export BOARD_QUOTA_RUNAWAY_X=100
 
 NOW=$(python3 -c 'import calendar; print(calendar.timegm((2026, 1, 12, 12, 0, 0)))')
 # iso <seconds before NOW> -> that moment as 2026-01-12T11:59:00Z
@@ -532,6 +537,8 @@ quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
 echo "status-board: --quota-alert"
 QUOTA_OPTS=--quota-alert
 quota
+is "fast: no push unless asked" "$OUT$(sent)" "0"
+quota BOARD_QUOTA_ALERT_FAST=1
 is "fast: exit 0" "$RC" 0
 is "fast: one push, keyed by the window, its reset time and the state" "$(cat "$FAKE/notify.calls")" \
   "send --kind needs-you --project quota --key quota-week-$((NOW + 574560))-fast week FAST: 21% used, out in ~32h, 5d before reset; pace 2.5%/h, last hour 4.0%/h; out 2026-01-13 19:36 UTC, resets 2026-01-19 03:36 UTC"
@@ -545,11 +552,31 @@ rm -f "$FAKE/notify.calls"
 # The 5-hour window: 60% in 8,990 s is 24%/h, so the other 40% take 1 h 39 m and the reset is in
 # 2 h 30 m. Its reset time is 10 s past a minute, and the key has it to the minute.
 quota_log "0 60 9010 21 574560"
-quota
+quota BOARD_QUOTA_ALERT_FAST=1
 is "two windows, two pushes" "$(sent)" 2
 has "the week first" "$(sed -n 1p "$FAKE/notify.calls")" "--key quota-week-$((NOW + 574560))-fast week FAST"
 has "the 5-hour window has its key" "$(sed -n 2p "$FAKE/notify.calls")" "--key quota-5h-$((NOW + 9000))-critical 5h CRITICAL: 60% used, out in ~1h39m, 50m before reset"
 rm -f "$FAKE/notify.calls"
+# RUNAWAY: the week's last hour ran at 4.0%/h, 6.7 times the even 100% / 168 h = 0.6%/h, and
+# at that pace it is out in ~20h, before the reset.
+quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+quota BOARD_QUOTA_RUNAWAY_X=4
+is "runaway: one push, keyed by the window, its reset, the state and the day" "$(cat "$FAKE/notify.calls")" \
+  "send --kind needs-you --project quota --key quota-week-$((NOW + 574560))-runaway-20260112 week RUNAWAY: 21% used, out in ~20h, 6d before reset; last hour 4.0%/h, window 2.5%/h; out 2026-01-13 07:45 UTC, resets 2026-01-19 03:36 UTC"
+rm -f "$FAKE/notify.calls"
+quota BOARD_QUOTA_RUNAWAY_X=7
+is "under BOARD_QUOTA_RUNAWAY_X times the even pace it is not" "$(sent)" 0
+QUOTA_OPTS=""
+quota BOARD_QUOTA_RUNAWAY_X=4
+has "the board's line says RUNAWAY" "$(second)" "out in ~20h, 6d before reset  RUNAWAY"
+quota BOARD_QUOTA_RUNAWAY_X=4 BOARD_QUOTA_CRITICAL_HOURS=24
+has "critical ranks above it" "$(second)" "CRITICAL"
+# A window that runs fast in its last hour but lasts to the reset is no runaway: 5h at 40% after
+# 4 of its 5 hours, 30%/h in the last hour, is out in 2h, after the reset in 1h.
+quota_log "3600 - - - -" "3600 10 3600 - -" "0 40 3600 - -"
+quota BOARD_QUOTA_RUNAWAY_X=1
+has "fast in the last hour, but lasts to the reset: ok" "$(printf '%s\n' "$OUT" | grep 'QUOTA 5h')" "  ok"
+QUOTA_OPTS=--quota-alert
 quota_log "1200 18 9000 39.5 302400" "0 20 9000 40.5 302400"
 quota
 is "ok: nothing printed" "$OUT$ERR" ""
@@ -563,7 +590,7 @@ is "no log: nothing printed" "$OUT$ERR" ""
 is "no log: exit 0" "$RC" 0
 is "and nothing was sent in the three" "$(sent)" 0
 quota_log "0 - - 21 574560"
-quota STATUS_BOARD_NOTIFY="$T/no-such-notify"
+quota BOARD_QUOTA_ALERT_FAST=1 STATUS_BOARD_NOTIFY="$T/no-such-notify"
 is "a missing notify.sh is said, and is not a failure" "$RC: $OUT" "0: status-board: not sent, no notify.sh beside this script"
 QUOTA_OPTS="--quota-alert --digest"
 quota
@@ -571,9 +598,9 @@ is "--quota-alert with --digest" "$RC" 4
 # Through the real notify.sh: the item it opens stops a second push, and the board shows the
 # window's own line in place of that item.
 QUOTA_OPTS=--quota-alert
-quota STATUS_BOARD_NOTIFY="$N" NOTIFY_NOW="$NOW"
+quota BOARD_QUOTA_ALERT_FAST=1 STATUS_BOARD_NOTIFY="$N" NOTIFY_NOW="$NOW"
 has "the real notify.sh records the push" "$(grep -c "quota-week-$((NOW + 574560))-fast" "$T/state/agent-harness/attention.tsv")" 2
-quota STATUS_BOARD_NOTIFY="$N" NOTIFY_NOW="$((NOW + 600))"
+quota BOARD_QUOTA_ALERT_FAST=1 STATUS_BOARD_NOTIFY="$N" NOTIFY_NOW="$((NOW + 600))"
 has "a second run is suppressed by the key" "$OUT" "suppressed, this key already has an open item (quota-week-$((NOW + 574560))-fast)"
 QUOTA_OPTS=""
 quota

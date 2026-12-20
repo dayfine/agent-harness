@@ -1224,7 +1224,7 @@ def summary_embed(team):
     lines = []
     for window in team["quota"]:
         line = re.sub(r"(\d+(?:\.\d+)?%)", r"**\1**", tidy(quota_line(window, team["now"])), count=1)
-        lines.append(re.sub(r" (ok|FAST|CRITICAL|STALE)$", r" **\1**", line))
+        lines.append(re.sub(r" (ok|FAST|RUNAWAY|CRITICAL|STALE)$", r" **\1**", line))
     counts = collections.Counter(report["verdict"] for report in reports)
     lines.append(" \u00b7 ".join(["**%d** %s" % (counts[v], v) for v in VERDICTS if counts[v]]) or "no session")
     if reports:
@@ -1232,7 +1232,7 @@ def summary_embed(team):
     lines += ["%s: %s" % (label, re.sub(r"(NOT SUPPLIED|\d+)", r"**\1**", text)) for label, text in milestone_header(team)]
     states = set(window["state"] for window in team["quota"])
     tones = set(tone(report) for report in reports)
-    if "critical" in states or "red" in tones:
+    if states & {"critical", "runaway"} or "red" in tones:
         colour = "red"
     else:
         colour = "amber" if "fast" in states or "amber" in tones else "green"

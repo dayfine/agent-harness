@@ -46,6 +46,11 @@ $HOME/src/beta
 # percentage of it is used.
 #BOARD_QUOTA_CRITICAL_HOURS=12
 #BOARD_QUOTA_CRITICAL_PCT=90
+# RUNAWAY: the last hour's pace is at least this many times the even pace (100% over the
+# window's length), and the window will run out before its reset. --quota-alert pushes it at
+# most once a day, and pushes a plain FAST window only with BOARD_QUOTA_ALERT_FAST=1.
+#BOARD_QUOTA_RUNAWAY_X=4
+#BOARD_QUOTA_ALERT_FAST=0
 
 # ---- dev/lib/team-report.sh ----
 # The report reads the session folders, BOARD_SESSION_WINDOW_MIN, BOARD_CONTEXT_BUDGET,

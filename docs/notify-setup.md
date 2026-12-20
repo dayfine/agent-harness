@@ -100,8 +100,11 @@ Commands below are run from the repo root.
    counts, `gh` on its `PATH` and logged in.
 
    For the plan's usage windows, have it also run `sh dev/lib/status-board.sh --quota-alert`
-   every 10 minutes: one `needs-you` push when a window is set to run out before its reset,
-   once per window and state, and nothing otherwise (it needs the quota log, `BOARD_QUOTA_LOG`).
+   every 10 minutes: one `needs-you` push when a window is critical, or runaway (its last
+   hour ran at `BOARD_QUOTA_RUNAWAY_X`, default 4, times the even pace and it will run out
+   before its reset; at most one a day), and nothing otherwise (it needs the quota log,
+   `BOARD_QUOTA_LOG`). A window that is merely fast (set to run out a little early) is not
+   pushed unless you set `BOARD_QUOTA_ALERT_FAST=1`.
 
 7. **Optional: a team report twice a day.** `team-report.sh` gives each live
    session a block: its goal, what it has to show for the last 24 hours, what

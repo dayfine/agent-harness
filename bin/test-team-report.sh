@@ -26,7 +26,7 @@ is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"
 
 unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
   BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF \
-  BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT \
+  BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT BOARD_QUOTA_RUNAWAY_X BOARD_QUOTA_ALERT_FAST \
   REPORT_STALE_MIN REPORT_IDLE_WAKES REPORT_IDLE_SHARE REPORT_SPIN_CALLS REPORT_SHORT_REPLY REPORT_TAIL_MB \
   REPORT_WRITE_TOOLS REPORT_CHANGE_COMMANDS TEAM_REPORT_NOTIFY TEAM_REPORT_NOW \
   REPORT_NO_OUTPUT_TOKENS REPORT_MILESTONES REPORT_MILESTONES_TIMEOUT \
@@ -36,6 +36,10 @@ unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCR
 mkdir -p "$T/home" "$T/config" "$T/state" "$T/bin" "$T/fake" "$T/sessions" "$T/beta"
 export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
 export TZ=UTC NOTIFY_DESKTOP=0
+# The made-up week below runs at 4%/h in its last hour, which is runaway by default (4 times the
+# even 0.6%/h); the tests of the other states set the bar out of reach, and the runaway tests
+# set it back.
+export BOARD_QUOTA_RUNAWAY_X=100
 
 NOW=$(python3 -c 'import calendar; print(calendar.timegm((2026, 1, 12, 12, 0, 0)))')
 # iso <seconds before NOW> -> that moment as 2026-01-12T11:59:00Z

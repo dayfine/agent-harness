@@ -13,13 +13,19 @@
 #                 line per other section, to post with notify.sh:
 #                   status-board.sh --digest | notify.sh send --kind info --key board-digest -
 #     --quota-alert
-#                 for a scheduler: no board. For each plan window that is FAST or CRITICAL, one
-#                 push with the percentage, the pace, the projected end and the reset time:
+#                 for a scheduler: no board. For each plan window that is CRITICAL or RUNAWAY
+#                 (and FAST, only with BOARD_QUOTA_ALERT_FAST=1), one push with the percentage,
+#                 the pace, the projected end and the reset time:
 #                   notify.sh send --kind needs-you --project quota \
-#                     --key quota-<week|5h>-<reset time, epoch to the minute>-<fast|critical> TEXT
-#                 and what notify.sh answered is printed. With no such window nothing is sent
-#                 or printed. notify.sh keeps the item open, so each state of a window is
-#                 pushed once. Exit 0 either way.
+#                     --key quota-<week|5h>-<reset time, epoch to the minute>-<state> TEXT
+#                 where a runaway's key ends -runaway-<YYYYMMDD>. What notify.sh answered is
+#                 printed. With no such window nothing is sent or printed. notify.sh keeps the
+#                 item open, so each state of a window is pushed once, a runaway at most once
+#                 a day. Exit 0 either way.
+#                 RUNAWAY: the last hour's pace is BOARD_QUOTA_RUNAWAY_X (4) times the even
+#                 pace (100% over the window's length) or more, and the window is projected to
+#                 run out before its reset: use that has run away, not a week that merely ends
+#                 early (FAST).
 #     --no-gh     no GitHub calls: the PRS section is skipped
 #     --plain     no colour (also when NO_COLOR is set or the output is not a terminal)
 #     --config    config file (default ${XDG_CONFIG_HOME:-~/.config}/agent-harness/board.conf,
@@ -40,7 +46,7 @@
 # Sections. One whose source is absent is one "skipped" line, never an error.
 #   NEEDS YOU       open items of the attention file (notify.sh), targets parked in a
 #                   project's scarce-run ledger, PRs that are ready (not draft) with green
-#                   checks, and a plan window that is FAST or CRITICAL (the items that
+#                   checks, and a plan window that is FAST, RUNAWAY or CRITICAL (the items that
 #                   --quota-alert opened are not listed beside it). Oldest first.
 #   RUNNING         Scarce launches not yet closed. Agent sessions: every session in the live
 #                   registry (BOARD_SESSIONS_DIR) whose process is alive, and every session

@@ -253,7 +253,7 @@ QUOTA_RECENT = 3600         # the recent pace is over the rows of the hour befor
 QUOTA_SPAN = 600            # a pace needs this much time behind it: two rows this far apart for the
                             # recent one, a reading this long after the window's start for the other
 QUOTA_SAME_RESET = 60       # reset times this close are one window
-QUOTA_MARK = {"ok": "ok", "fast": "FAST", "critical": "CRITICAL", "stale": "STALE"}
+QUOTA_MARK = {"ok": "ok", "fast": "FAST", "runaway": "RUNAWAY", "critical": "CRITICAL", "stale": "STALE"}
 
 
 def quota_number(text):
@@ -279,7 +279,7 @@ def quota_rows(path, now):
                   key=lambda row: row["epoch"])
 
 
-def quota_window(name, kind, length, rows, now, critical_hours, critical_pct):
+def quota_window(name, kind, length, rows, now, critical_hours, critical_pct, runaway_x=4):
     """One window from its readings; quota_windows() says what the keys are. Several sessions
     write the log, each the reading of its own last call, so an idle one writes an old, lower
     percentage between fresh rows. Inside one window the percentage only rises: the window is
@@ -320,6 +320,9 @@ def quota_window(name, kind, length, rows, now, critical_hours, critical_pct):
         window["state"] = "critical"
         if early:
             window["out"], window["by"] = early[0]
+    elif window["recent"] is not None and window["recent"] >= runaway_x * 100.0 / (length / 3600.0) and early:
+        window["state"] = "runaway"
+        window["out"], window["by"] = early[0]
     elif window["end"] is not None and window["end"] < resets:
         window["state"], window["out"] = "fast", window["end"]
     else:
@@ -335,6 +338,9 @@ def quota_windows(now):
                 window whose reset time has passed (reset is True, used is 0, last is what the
                 reading said)
       fast      at that pace, 100% comes before the reset
+      runaway   the last hour's pace is at least BOARD_QUOTA_RUNAWAY_X (4) times the even pace
+                (100% over the window's length), and 100% comes before the reset at that pace or
+                the window's; it ranks between fast and critical
       critical  100% comes within BOARD_QUOTA_CRITICAL_HOURS (12) and before the reset, at
                 that pace or at the last hour's; or used is at or above BOARD_QUOTA_CRITICAL_PCT (90)
     With a reading: used (percent, the highest reading of the window), resets and start (epoch; start is resets - length), read
@@ -346,8 +352,9 @@ def quota_windows(now):
     (window or recent)."""
     path = os.path.expanduser(setting("BOARD_QUOTA_LOG", os.path.join(STATE_DIR, "quota-log.tsv")))
     hours, pct = int_setting("BOARD_QUOTA_CRITICAL_HOURS", 12), int_setting("BOARD_QUOTA_CRITICAL_PCT", 90)
+    runaway = int_setting("BOARD_QUOTA_RUNAWAY_X", 4)
     rows = quota_rows(path, now)
-    return [quota_window(name, kind, length, rows, now, hours, pct) for name, kind, length in QUOTA_WINDOWS]
+    return [quota_window(name, kind, length, rows, now, hours, pct, runaway) for name, kind, length in QUOTA_WINDOWS]
 
 
 def about(seconds):
@@ -404,7 +411,7 @@ def quota_line(window, now, room=1000):
 
 
 def quota_brief(window, now):
-    """A fast or critical window in a few words: 'week FAST: 21% used, out in ~32h, 5d before reset'."""
+    """A fast, runaway or critical window in a few words: 'week FAST: 21% used, out in ~32h, 5d before reset'."""
     return "%s %s: %s used, %s" % (window["name"], QUOTA_MARK[window["state"]], percent(window["used"]),
                                    quota_outlook(window, now))
 

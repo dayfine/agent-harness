@@ -197,7 +197,7 @@ def gather(opts, now):
                                "project": item.get("project") or "-", "text": item.get("text", "")})
     board["quota"] = quota_windows(now)
     for window in board["quota"]:
-        if window["state"] in ("fast", "critical"):
+        if window["state"] in ("fast", "runaway", "critical"):
             board["needs"].append({"age": window["age"], "tag": "quota", "key": "", "project": "plan",
                                    "text": quota_brief(window, now)})
 
@@ -409,7 +409,7 @@ def screen(board, opts, now):
 
 
 STYLES = {"title": "1", "head": "1", "hot": "1;31", "warn": "1;33", "dim": "2"}
-QUOTA_STYLE = {"fast": "warn", "critical": "hot"}
+QUOTA_STYLE = {"fast": "warn", "runaway": "hot", "critical": "hot"}
 MARKS = (("OVER", "1;31"), ("STALE", "1;31"), ("ci:fail", "31"), ("ci:ok", "32"), ("ci:run", "33"))
 
 
@@ -470,12 +470,14 @@ def clock():
 
 
 def quota_alert(now):
-    """One needs-you push per plan window that is fast or critical. The key names the window, its
-    reset time (to the minute) and the state, and notify.sh keeps the item open, so each state
-    of a window is pushed once."""
+    """One needs-you push per plan window that is critical or runaway, and fast only with
+    BOARD_QUOTA_ALERT_FAST=1. The key names the window, its reset time (to the minute) and the
+    state, and a runaway's also the day, and notify.sh keeps the item open, so each state of a
+    window is pushed once (a runaway at most once a day)."""
     notify = os.environ.get("STATUS_BOARD_NOTIFY") or ""
+    states = ("critical", "runaway") + (("fast",) if setting("BOARD_QUOTA_ALERT_FAST", "0") == "1" else ())
     for window in quota_windows(now):
-        if window["state"] not in ("fast", "critical"):
+        if window["state"] not in states:
             continue
         if not os.path.isfile(notify):
             print("status-board: not sent, no notify.sh beside this script")
@@ -485,6 +487,8 @@ def quota_alert(now):
         text = "; ".join(part for part in (quota_brief(window, now), ", ".join(quota_paces(window)), ", ".join(times))
                          if part)
         key = "quota-%s-%d-%s" % (window["name"], round(window["resets"] / 60.0) * 60, window["state"])
+        if window["state"] == "runaway":
+            key += time.strftime("-%Y%m%d", time.localtime(now))
         code, out, err = run(["sh", notify, "send", "--kind", "needs-you", "--project", "quota", "--key", key, text],
                              timeout=60)
         said = [clean(line) for line in (out + err).splitlines() if line.strip()]
