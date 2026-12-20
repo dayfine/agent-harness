@@ -254,6 +254,16 @@ Configure with environment variables: `HANDOFF_GLOB` (default
 `UTC`; defines "today"), and `GATE_STATUS_CMD` (optional, e.g. `sh dev/scripts/pr_gate_status.sh`;
 skipped when unset or not found). Test: `sh bin/test-session-brief.sh`.
 
+## Tests
+
+Each script in `dev/lib/` and `bin/` has its test in `bin/test-<name>.sh`, and
+`.github/workflows/harness-check.yml` runs them all. When a script's logic lives
+in a Python file (`dev/lib/token_meter.py` behind `token-meter.sh`), that logic is
+tested function by function with `unittest` in `dev/lib/<name>_test.py`, beside the module (standard
+library only; run it with `python3 -B` so it leaves no `__pycache__`), and the
+`.sh` test is only an end-to-end smoke test of the entry point and the output as
+a whole.
+
 ## CLI tooling
 
 All three subcommands are implemented and available in `v0.1.0`:
