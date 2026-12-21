@@ -1,6 +1,7 @@
 # Design: scarce runs, the meter and lanes
 
-Status: agreed design, 2026-12-20. Build in progress; see "Build order".
+Status: agreed design, 2026-12-20. Build order steps 1 to 5 are on main.
+"Any entry point" was added the same day and is proposed, not yet built.
 
 ## Summary
 
@@ -19,6 +20,10 @@ agent session stays the orchestrator.
 4. **A view for the human.** A board, a team report and a push channel, so
    that the human reads where things stand instead of asking, and a rule for
    how sessions communicate.
+
+5. **Any entry point (proposed).** The same gate, report and push for a
+   session started from another agent CLI, by binding each of them to a layer
+   every CLI shares and keeping CLI-specific code in small adapters.
 
 Moving work to other model providers is the last and smallest part. The
 measurements below say that most waste is in how the loop is run, not in
@@ -211,6 +216,127 @@ over budget.
   behind quota guards. No gateway or proxy sits on a plan login. Any fan-out
   goes to an API key.
 
+## Any entry point
+
+Proposed. Parts 1 to 4 were built against one agent CLI. Three of them lean
+on that CLI's own hooks and files: the hook that refuses a raw scarce run,
+the reading of sessions for the board, the report and the meter, and the
+push when a session waits. A session started from another CLI (Codex and
+Antigravity are the two in use) can follow the written rules and call the
+gate, but nothing stops it from skipping the gate, and it does not appear on
+the board.
+
+The fix is not a second copy of each part per CLI. Each need is bound to a
+layer that every entry point shares, and what must read a CLI's internals
+sits behind one small adapter that is allowed to be incomplete.
+
+### Tier 1: holds for any CLI
+
+Nothing here reads a CLI's files.
+
+**Rules.** `AGENTS.md` and `.agents/rules/` are the one source. A CLI that
+reads another file gets a pointer file with no rules of its own.
+
+**The gate is enforced at the resource.** A hook can only stop the agents
+of the CLI that runs it. The check moves to where the resource is used:
+
+- `scarce-run.sh run` already exports the launch id to the command it
+  starts. A new `scarce-run.sh verify --resource R` exits 0 only when that
+  id names an open launch on `R` in the ledger, and prints the refusal and
+  the fix otherwise. The human's override variable works as it does today.
+- A project binds its resource to `verify` in the strongest way it can:
+
+| Binding | How | Holds against | Fits |
+|---|---|---|---|
+| The gate holds the key | The credential or handle exists only inside a launch: the gate's config names a file or command that yields it, and the gate puts it in the launched command's environment | Any path to the resource | A paid API, a cloud job queue, a render farm |
+| The runner asks | The project's own runner calls `verify` before it touches the resource | A full path to the runner | Local hardware |
+| A generated shim | The project lists guarded command names; the harness writes shims that call `verify` and are put first on `PATH` | A plain call by name | A tool the project cannot edit |
+| The CLI's hook | As today | That CLI's agents only | An early, readable refusal on top of one of the above |
+
+The call in a project's runner is one line and holds no policy: limits,
+streaks and briefs stay in the gate. `verify` trusts the environment and
+the ledger, so it stops mistakes and skipped rules, not an agent that forges
+a launch id; only the first binding does that.
+
+**The report is keyed by lane, not by session.** A lane is a project plus a
+worktree or branch. Commits, pull requests, milestone counts and scarce
+launches (the ledger records the folder a launch came from) belong to a lane
+whoever produced them, so work done from any CLI shows with no adapter.
+Sessions are attached to a lane by their working folder when an adapter can
+see them; a lane with output and no visible session says so. The ledger's
+`session` column becomes `agent`, written as `<cli>:<id>`.
+
+**Unattended runs go through a launcher.** The lanes rule allows one
+unattended run per plan. `lane-run.sh --cli NAME --task FILE` is the only
+supported way to start one: it takes the plan's single slot, records the
+CLI, the lane, the task file, start, end and exit code in a runs log,
+watches the output, and calls `notify.sh` on exit or when nothing has been
+printed for a set time. If the CLI prints a usage summary, the launcher
+keeps it. The board and the report read the runs log, so these runs are
+fully visible without reading the CLI's own files. `codex-dispatch` moves
+onto it.
+
+### Tier 2: adapters, best effort
+
+One adapter per CLI turns its local records into a common record. The
+board, the report and the meter read only that record.
+
+| Field | Meaning |
+|---|---|
+| `cli`, `id`, `parent` | Which CLI, its session id, the session that started it |
+| `cwd`, `branch` | Where it works; this attaches it to a lane |
+| `started`, `last_activity` | Times |
+| `state` | busy, idle, waiting on the human, or unknown |
+| `tokens` | Input, output, cache read and cache write per call or per turn, when the CLI records them |
+| `context`, `context_window` | Tokens re-read per call, and the model's limit |
+| `goal` | The session's stated goal line, when one can be read |
+| `quota` | The plan's usage readings with their reset times |
+
+An adapter is a module `dev/lib/agent_sessions_<cli>.py` with two functions,
+`sessions(now, window)` and `quota(now)`. Every field is optional, and an
+adapter returns nothing rather than fail. A machine lists its CLIs in the
+board's config. Each adapter is tested on made-up records only.
+
+What the two CLIs keep, as found on one machine (undocumented, so each is
+checked again when the adapter is written):
+
+| CLI | Sessions | Tokens | Quota | Hooks |
+|---|---|---|---|---|
+| Codex | One log file per session with the working folder, git state and parent | Counted per turn | Readings in the same records | A hooks feature exists; not yet tried |
+| Antigravity | An index of conversations with workspace and time; one database per conversation with steps and their status | Inside binary fields; not readable without the format | Not found | Not found |
+
+So the Codex adapter can fill most of the record, and the Antigravity
+adapter starts with activity only.
+
+**A missing field is shown as missing.** The report prints `?` and not
+zero. A verdict that needs tokens (idle burn, no output for the spend, over
+budget) is not given to a session whose CLI records none; such a session is
+judged on what its lane delivered. Totals name the CLIs they cover. Token
+counts of different vendors are not added together: each plan has its own
+line, and list price is the only common unit.
+
+**Quota.** One line per plan, each from its own adapter, with the same
+states and the same alert rule.
+
+**Waiting on the human.** Where a CLI has a hook or a notify setting, the
+project registers `notify.sh` in it. Where it has none, the adapter infers
+waiting from a session that is idle after its own last message, and the
+board's scheduled check pushes it. Unattended runs are covered by the
+launcher.
+
+**Context budgets.** The 150k budget was set for one model family. With
+several, a budget is stated per CLI, as a number or a share of the window.
+
+### What this part does not include
+
+- A translation of one CLI's transcript into another's, or one shared front
+  end for all of them.
+- Reading any CLI's credentials. An adapter reads counts, times, folders and
+  the goal line, and nothing it reads leaves the machine except what the
+  push rule already allows.
+- A promise that adapters keep up. The formats are internal and change with
+  versions; tier 1 is what must hold.
+
 ## The human's view and team communication
 
 Several sessions and their subagents work at once, and from outside the human
@@ -258,9 +384,9 @@ Following the three-layer model in `CLAUDE.md`:
 
 | Layer | Holds |
 |---|---|
-| Reusable (this repo) | The gate and ledger script, the hook that refuses a raw scarce-run command, the meter, the board, the team report and the push script, the brief template and its check, the ready-task script, and the rules that describe them. |
-| Project | A small config (the ledger path, thresholds, the patterns of the raw command), a result reader that turns the project's own run records into trial lines, its briefs, and the registration of the hook. |
-| Machine | The list of projects the board covers and the push webhook. Both live in the user's config folder, outside every repo. |
+| Reusable (this repo) | The gate and ledger script with `verify`, the shim generator, the launcher for unattended runs, the session adapters, the hook that refuses a raw scarce-run command, the meter, the board, the team report and the push script, the brief template and its check, the ready-task script, and the rules that describe them. |
+| Project | A small config (the ledger path, thresholds, the patterns of the raw command), a result reader that turns the project's own run records into trial lines, its briefs, the registration of the hook, and its binding of each scarce resource to `verify`. |
+| Machine | The list of projects the board covers, the agent CLIs in use and the push webhook. Both live in the user's config folder, outside every repo. |
 
 The hook follows a pattern that has already worked for one guard: a wrapper
 is the only supported way to start the action, and the raw command is
@@ -289,6 +415,15 @@ refused. An explicit environment override exists for the human.
    frozen.
 8. Secondary lanes, judged by the meter.
 
+For "Any entry point", in this order:
+
+9. `verify`, the shim generator, and the binding in the first consuming
+   project.
+10. The report keyed by lane.
+11. The Codex adapter and its quota line.
+12. The launcher for unattended runs, with `codex-dispatch` moved onto it.
+13. The Antigravity adapter, activity only, after a look at its format.
+
 ## Open
 
 - Every threshold is a starting value: three failures, 80% over ten runs,
@@ -306,6 +441,14 @@ refused. An explicit environment override exists for the human.
   output, not whether the work is good. If the rules prove too thin, a small
   model may write a short reading from the report's facts, never from the
   transcripts.
+- `verify` cannot tell a forged launch id from a real one. Whether any
+  project needs the key-holding binding for that reason is not known yet.
+- The ledger is local to one machine. A resource used from two machines
+  would need a shared ledger; not designed.
+- Whether Antigravity's token counts can be read at all, and whether Codex's
+  hooks can refuse a command before it runs, are both unchecked.
+- A scarce resource that is the human's own attention has no command to
+  guard. Parking and the push cover it; this part does not.
 - A session's goal is known exactly only when the session states one. Until
   sessions follow `team-communication.md`, the report falls back to the
   session's title and its latest recap.
