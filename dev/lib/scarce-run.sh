@@ -294,11 +294,12 @@ _ensure_ledger() {
 # id, which a child started straight from this shell sees as its $PPID.
 # SCARCE_LOCK_TRACE=FILE appends one line per lock step, for a test to print.
 _ltrace() {
-  [ -z "${SCARCE_LOCK_TRACE:-}" ] || echo "$(date -u +%H:%M:%S) $$ $*" >> "$SCARCE_LOCK_TRACE"
+  [ -z "${SCARCE_LOCK_TRACE:-}" ] || echo "$(date -u +%H:%M:%S.%N) $$ $* ino=$(ls -di "$SCARCE_LEDGER.lock" 2>/dev/null | awk '{print $1}')" >> "$SCARCE_LOCK_TRACE"
 }
 
 _lock() {
   tries=0
+  _ltrace "try"
   until mkdir "$SCARCE_LEDGER.lock" 2>/dev/null; do
     holder=$(cat "$SCARCE_LEDGER.lock/pid" 2>/dev/null || echo "")
     _ltrace "wait holder='$holder'"
@@ -311,6 +312,7 @@ _lock() {
     [ "$tries" -le 20 ] || _die "the ledger lock is held (pid ${holder:-unknown}): $SCARCE_LEDGER.lock" 1
     sleep 1
   done
+  _ltrace "mkdir ok"
   sh -c 'echo "$PPID" > "$1"' sh "$SCARCE_LEDGER.lock/pid"
   LOCKED=1
   _ltrace "locked pid=$(cat "$SCARCE_LEDGER.lock/pid" 2>/dev/null)"
@@ -323,6 +325,7 @@ _unlock() {
   _ltrace "unlock"
   rm -rf "$SCARCE_LEDGER.lock"
   LOCKED=
+  _ltrace "unlocked"
 }
 
 # One event: a whole line in one printf with >>, so two writers cannot mix.
