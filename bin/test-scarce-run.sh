@@ -346,9 +346,14 @@ x=$(true); (exit 0); echo a | cat > /dev/null
 PROBE
 echo "  note: this shell runs the EXIT trap in subshells: $("$SH" "$D/trap-probe.sh" "$D/trap-probe.out")"
 check "six launches at once: one header, 18 whole lines" '[ "$(grep -c "^time$(printf "\t")" "$LEDGER")" -eq 1 ] && [ "$(events open)" -eq 6 ] && [ "$(events trial)" -eq 6 ] && [ "$(events close)" -eq 6 ] && fields_ok'
-# Several rounds, each from a fresh ledger: losing the lock is a matter of timing.
+# Several rounds, each straight after six launches on other resources (the
+# two failures seen in CI came then): losing the lock is a matter of timing.
 for round in 1 2 3 4 5 6 7 8; do
   new "same$round"
+  for i in 1 2 3 4 5 6; do
+    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_LOCK_TRACE="$D/lock.trace" "$SH" "$SR" run --target "cp-$i" --kind verification --resource "dev-$i" -- true > "$D/out.$i" 2>&1) &
+  done
+  wait
   # The launch that wins holds the resource until the other one has been
   # answered, so the result does not depend on how fast the machine is.
   cat > "$D/hold.sh" <<HOLD
