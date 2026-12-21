@@ -868,5 +868,48 @@ RC=0
 "$SH" "$HOOK" --help > "$H/out" 2>&1 < /dev/null || RC=$?
 check "--help" '[ "$RC" -eq 0 ] && grep -q "PreToolUse" "$H/out"'
 
+echo "scarce-run-hook --cli agy (Antigravity's field names and JSON refusal):"
+agy_json() { # cwd, command [, tool name]
+  python3 -c 'import json, sys
+print(json.dumps({"conversationId": "c", "hookEventName": "PreToolUse", "cwd": sys.argv[1],
+    "toolCall": {"name": sys.argv[3] if len(sys.argv) > 3 else "run_command",
+                 "args": {"CommandLine": sys.argv[2], "WaitMsBeforeAsync": 0}}}))' "$@"
+}
+agy() { # cwd, command [, tool name]; sets RC, stdout in $H/out, stderr in $H/err
+  agy_json "$@" > "$H/in"
+  RC=0
+  env HOME="$T/home" SCARCE_RUN_CONF= "$SH" "$HOOK" --cli agy < "$H/in" > "$H/out" 2> "$H/err" || RC=$?
+}
+agy_field() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$H/out" "$1"; }
+passes() { [ "$RC" -eq 0 ] && [ "$(cat "$H/out")" = "{}" ] && [ ! -s "$H/err" ]; }
+
+agy "$H/proj" "bench-run cp-1 --trials 3"
+check "the raw command is refused: exit 0, decision deny in JSON on stdout" '[ "$RC" -eq 0 ] && [ "$(agy_field decision)" = deny ] && [ ! -s "$H/err" ]'
+check "the reason names the command, the gate command and the rule" 'agy_field reason | grep -q "bench-run cp-1 --trials 3" && agy_field reason | grep -q "sh dev/lib/scarce-run.sh run --target" && agy_field reason | grep -q "scarce-runs\.md"'
+agy "$H/proj" "cd src && DEBUG=1 ./bench-run cp-1 2>&1 | tail -n 5"
+check "a raw command in a later segment: refused" '[ "$(agy_field decision)" = deny ]'
+agy "$H/proj" "sh dev/lib/scarce-run.sh run --target cp-1 --kind baseline -- bench-run cp-1"
+check "the wrapped command passes with {}" 'passes'
+agy "$H/proj" "SCARCE_RUN_HUMAN=1 bench-run cp-1"
+check "the human override passes" 'passes'
+agy "$H/proj" "ls -la"
+check "another command passes" 'passes'
+agy "$H/proj" "bench-run cp-1" read_file
+check "another tool passes" 'passes'
+agy "$H/bare" "bench-run cp-1"
+check "no config: fails open with {}" 'passes'
+hook_json "$H/proj" "bench-run cp-1" > "$H/in"
+RC=0
+env HOME="$T/home" SCARCE_RUN_CONF= "$SH" "$HOOK" --cli agy < "$H/in" > "$H/out" 2> "$H/err" || RC=$?
+check "Claude Code's input under --cli agy: fails open with {}" 'passes'
+agy "$H/proj" "bench-run cp-1"
+cp "$H/in" "$H/agy-in"
+RC=0
+env HOME="$T/home" SCARCE_RUN_CONF= "$SH" "$HOOK" < "$H/agy-in" > "$H/out" 2> "$H/err" || RC=$?
+check "Antigravity's input without --cli: fails open, quietly" 'quiet'
+RC=0
+"$SH" "$HOOK" --cli other > "$H/out" 2>&1 < /dev/null || RC=$?
+check "--cli with an unknown name is a usage error" '[ "$RC" -eq 4 ]'
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
