@@ -24,7 +24,8 @@
 #       Claude Code hook mode (the default): reads the hook's JSON on stdin. For SessionStart,
 #       UserPromptSubmit and PostToolUse it prints
 #         {"hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": TEXT}}
-#       where TEXT lists the notices for the project of the event's cwd (and "all") that are in
+#       where TEXT lists the notices for the project of the event's cwd, or when that is in no
+#       repo of CLAUDE_PROJECT_DIR (and "all") that are in
 #       force and that this session has not been given. A session gets a notice once. With no
 #       notice file newer than the session's mark it prints nothing and runs no git. Any other
 #       event, bad JSON or an error: exit 0, nothing printed.
@@ -168,6 +169,9 @@ _hook() {
   cwd=$(_field cwd)
   project=""
   [ -d "$cwd" ] && project=$(_project_of "$cwd")
+  # A session that has moved to a folder outside every repo (a scratch folder) is still its
+  # project's: Claude Code names the folder it started in.
+  [ -z "$project" ] && [ -d "${CLAUDE_PROJECT_DIR:-}" ] && project=$(_project_of "$CLAUDE_PROJECT_DIR")
   found=$(_unseen "$session" "$project")
   [ -n "$found" ] || _none
   body=$(printf '%s\n' "$found" | while IFS='	' read -r at text; do

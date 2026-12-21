@@ -62,6 +62,8 @@ has "a session start gets them too" "$(hook s3 "$T/beta" SessionStart)" '"hookEv
 is "another event gets nothing" "$(hook s4 "$T/alpha" Stop)" ""
 is "bad input gets nothing" "$(printf 'not json' | sn hook)" ""
 has "outside a repo, the notices for all" "$(hook s5 "$T/plain" | context)" "Disk is over budget"
+OUT=$(printf '{"session_id": "s6", "cwd": "%s", "hook_event_name": "PostToolUse"}' "$T/plain" | CLAUDE_PROJECT_DIR="$T/alpha" NOTICES_NOW=$NOW "$SH" "$SN" hook | context)
+has "a session that moved outside its repo is still its project's" "$OUT" "Queue runs go through"
 
 echo "session-notices: show, for an agent of any CLI"
 OUT=$(cd "$T/alpha-side" && sn show --as lane-one)
