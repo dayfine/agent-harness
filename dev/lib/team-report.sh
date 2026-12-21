@@ -8,7 +8,7 @@
 # no session is asked anything and no agent tokens are spent.
 #
 # Usage:
-#   team-report.sh [--hours N] [--format text|markdown|digest] [--send] [--show-json] [--all]
+#   team-report.sh [--hours N] [--format text|markdown|digest] [--send [--if-away N]] [--show-json] [--all]
 #                  [--no-gh] [--config FILE]
 #   team-report.sh names [--hours N] [--config FILE]
 #   team-report.sh milestones --check [PROJECT] [--config FILE]
@@ -35,6 +35,11 @@
 #                     --discord-json FILE -
 #                 with the digest line on stdin, and print what notify.sh answered. FILE is
 #                 the Discord message (below); every other sink gets the line.
+#     --if-away N with --send, the summary for a human who is away: nothing is sent when they
+#                 wrote to any session of the report in the last N hours (N at most --hours), and
+#                 otherwise the digest goes out under the key team-report-away with
+#                 --quiet-min N*60-5, so at most once per N hours. Run it every hour from a
+#                 scheduler with --hours N --if-away N.
 #     --show-json with --format digest: print the Discord message as JSON and nothing else
 #                 (the digest line goes to stderr). Nothing is sent without --send.
 #     names       one line per session, tab-separated, for filling the names file:

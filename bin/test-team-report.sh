@@ -835,6 +835,18 @@ run TEAM_REPORT_NOW=$((NOW - 14400)) GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/n
 has "a morning report has the morning key" "$(cat "$FAKE/notify.args")" "--key team-report-2026-01-12-am "
 has "--send with the text format prints the report" "$OUT" "TEAM REPORT   2026-01-12 08:00 UTC"
 has "and sends the digest" "$(sed -n 1p "$FAKE/notify.stdin")" "team report Mon 2026-01-12, last 24h"
+
+echo "team-report: the away summary"
+: > "$FAKE/notify.args"
+report --no-gh --format digest --send --if-away 24
+is "--if-away with a message from the human in that time exits 0" "$RC" 0
+has "and says why nothing was sent" "$(printf '%s\n' "$OUT" | tail -1)" "not sent, you wrote to a session"
+is "and notify.sh is not called" "$(cat "$FAKE/notify.args")" ""
+report --no-gh --format digest --send --if-away 0.01
+has "with no message from the human in that time it is sent under its own key, once per that long" \
+  "$(cat "$FAKE/notify.args")" "--key team-report-away --quiet-min 1 --discord-json"
+report --no-gh --send --if-away 48; is "--if-away above --hours is a usage error" "$RC" 4
+report --no-gh --if-away 2; is "--if-away without --send is a usage error" "$RC" 4
 rm -f "$FAKE/notify.args"
 report --no-gh
 if [ -f "$FAKE/notify.args" ]; then bad "without --send nothing is sent" "notify.sh was called"; else ok "without --send nothing is sent"; fi
