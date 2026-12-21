@@ -1,5 +1,7 @@
 #!/bin/sh
-# Tests for dev/lib/pr-tree.sh with a fake gh that serves fixture JSON.
+# Smoke test of dev/lib/pr-tree.sh with a fake gh that serves fixture JSON: the
+# entry point, the config file and the whole output, text and --json. The tree,
+# the queue and the reports are tested one by one in dev/lib/pr_tree_test.py.
 # Run with: sh bin/test-pr-tree.sh
 set -eu
 
@@ -60,10 +62,6 @@ check() {
 
 # --- Fixtures ---
 
-# A stack of three on the fork, listed out of order; no upstream.
-fixture stack me/proj \
-  "$(pr 3 "Third" c b me)" "$(pr 1 "First" a main me)" "$(pr 2 "Second" b a me)"
-
 # Two roots on main, one with a child and one upstream twin; an upstream-only
 # PR; another owner's upstream PR (dropped); an excluded PR; a send order.
 fixture roots me/proj \
@@ -76,30 +74,7 @@ cat > "$T/roots/pr-tree.json" <<'JSON'
 {"fork": "me/proj", "upstream": "org/proj", "limit": 2, "order": [14, 11], "exclude": [13]}
 JSON
 
-# A PR whose parent branch has no open PR (merged), with a child of its own.
-fixture merged me/proj "$(pr 6 "Child" f e me)" "$(pr 5 "Orphan" e gone me)"
-
-# Nothing open anywhere; the fork comes from `gh repo view`.
-fixture empty me/proj
-fixture empty org/proj
-
 # --- Expected output (captured from the heredoc version of pr-tree.sh) ---
-
-cat > "$T/want-stack" <<'EOF'
-## PR tree (me/proj)
-
-```
-main
-└── #1  First
-    └── #2  Second
-        └── #3  Third
-```
-
-## Queue
-
-**Send next** (1 free slot):
-- #1  First
-EOF
 
 cat > "$T/want-roots" <<'EOF'
 ## PR tree (me/proj → org/proj)
@@ -128,63 +103,6 @@ main
 - #11  Why
 EOF
 
-cat > "$T/want-roots-limit" <<'EOF'
-## PR tree (me/proj → org/proj)
-
-```
-main
-├── #10 ⇄ U#100 (approved)  Ex
-│   └── #12  Zed on X
-├── #11  Why
-├── #13  Excluded
-├── #14  Also ready
-└── U#101 (changes requested)  Upstream only
-```
-
-## Queue
-
-**Review now** (open upstream: 2 of 3):
-- #10 ⇄ U#100 (approved)  Ex
-- U#101 (changes requested)  Upstream only
-
-**Send next** (1 free slot):
-- #14  Also ready
-
-**After that** (parents merged, waiting for a slot):
-- #11  Why
-EOF
-
-cat > "$T/want-merged" <<'EOF'
-## PR tree (me/proj)
-
-```
-gone
-└── #5  Orphan  ⚠ base gone has no open PR (merged or deleted?)
-    └── #6  Child
-```
-
-## Queue
-
-**Send next** (0 free slots):
-- none (no PR has all its parents merged)
-EOF
-
-cat > "$T/want-empty" <<'EOF'
-## PR tree (me/proj → org/proj)
-
-```
-(no open PRs)
-```
-
-## Queue
-
-**Review now** (open upstream: 0 of 2):
-- none
-
-**Send next** (2 free slots):
-- none (no PR has all its parents merged)
-EOF
-
 cat > "$T/want-json" <<'EOF'
 {
   "tree": [
@@ -210,11 +128,7 @@ cat > "$T/want-json" <<'EOF'
 EOF
 
 echo "pr-tree:"
-check "stack of three, no upstream" stack "$T/want-stack" --fork me/proj
 check "two roots, upstream twin, order and exclude" roots "$T/want-roots" --config pr-tree.json
-check "--limit overrides the config" roots "$T/want-roots-limit" --config pr-tree.json --limit 3
-check "merged parent is flagged" merged "$T/want-merged" --fork me/proj
-check "no open PRs, fork from gh" empty "$T/want-empty" --upstream org/proj
 check "--json" roots "$T/want-json" --config pr-tree.json --json
 
 echo "$PASS passed, $FAIL failed"
