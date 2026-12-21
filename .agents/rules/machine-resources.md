@@ -69,8 +69,13 @@ did not get them removed. So three things do it:
   (`WORKTREE_GC_ROOTS`). It removes a worktree whose pull request is merged
   (none open on the branch) after 2 idle hours, dirty or not, keeping
   uncommitted files and later commits on a local branch `archive/wt-<folder>`
-  first; and a clean worktree whose HEAD is on a remote branch after 24 idle
-  hours. It never touches a worktree in the keep file
+  first; a clean worktree whose HEAD is on a remote branch after 24 idle
+  hours; and a scratch worktree, one with uncommitted files or unpushed
+  commits and no pull request ever opened from its branch (or only closed
+  ones), after 3 days with no change, keeping what it holds on
+  `archive/wt-<folder>` first. Work you still want from a scratch worktree
+  goes on a pushed branch, a pull request or the keep file before then. It
+  never touches a worktree in the keep file
   (`WORKTREE_GC_KEEP`), a locked one, one a running process names, or a
   primary checkout. Archive branches are deleted after 30 days: recover from
   one before then. Without `--apply` it only says what it would do.

@@ -32,6 +32,7 @@ your project.
     memory-consolidation.md    — "dreaming": curate the memory store on a churn-adaptive cadence; cross-repo tiers
     scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking, untrusted cheaper tier, a check at the resource for any CLI; agents read verdicts
     ramp-up-brief.md           — the one-page brief a new problem class needs before its first probe on a scarce device
+    lanes.md                   — each model plan only through its own CLI, one unattended run per plan, through lane-run.sh
   standing-rules.conf          — which agents must carry which standing-rules roles
 .claude/skills/
   pr-tree/SKILL.md             — "print the PR tree and queue"; runs dev/lib/pr-tree.sh
@@ -48,20 +49,30 @@ dev/
   lib/chain-runner.sh          — resumable step runner; exits on done / decision / failed, writes handoff.md
   lib/wait-pr-checks.sh        — bounded wait for a PR's checks; 0 green, 10 failed, 1 timeout
   lib/run-in-env.sh            — shell wrapper that execs commands inside the devcontainer
-  lib/pr-tree.sh               — stacked-PR tree + review/send queue (config: dev/pr-tree.json)
+  lib/pr-tree.sh               — stacked-PR tree + review/send queue (config: dev/pr-tree.json; program: pr_tree.py)
   lib/codex-review.sh          — advisory Codex review of one PR, validated then posted (config: dev/codex-review.env)
   lib/codex-quota.sh           — Codex 5-hour / weekly usage, with --guard exits for pacing
+  lib/agent_sessions_codex.py  — Codex CLI adapter: its sessions and plan quota on the board and team report (BOARD_CLIS)
+  lib/lanes.py                 — team report's lanes: commits, PRs and scarce runs per worktree, whoever (any CLI) worked there
   lib/codex-push.sh            — the only push Codex runs: current codex/* branch to origin
   lib/memory-dream-due.sh      — is a memory pass due? floor / ceiling / churn / index-fill (config: dev/memory-dream.conf)
   lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused; verify, key and shims bind the resource for any agent CLI (config: dev/scarce-run.conf)
   lib/scarce-run-hook.sh       — PreToolUse hook: refuses the raw scarce-run command outside scarce-run.sh
   lib/heavy-run.sh             — heavy-job launcher: slots, low priority, own process group, stops the group at the end; list, reap
   lib/machine-watch.sh         — processor and memory per agent session, orphans, disk and load limits; --alert pushes (program: machine_watch.py)
-  lib/worktree-gc.sh           — removes finished worktrees (PR merged, or clean and pushed; leftovers archived), expires archive branches; dry run unless --apply; check-add for the hook
+  lib/lane-run.sh              — launcher for unattended runs of another agent CLI: one slot per plan, runs log, notify at the end or when quiet; list, reap
+  lib/worktree-gc.sh           — removes finished worktrees (PR merged, clean and pushed, or scratch unchanged 3 days; leftovers archived), expires archive branches; dry run unless --apply; check-add for the hook
   lib/worktree-add-hook.sh     — PreToolUse hook: refuses `git worktree add` while a MACHINE_DISK_BUDGETS folder is over budget
   scarce-run.conf.example      — example config for the two scripts above
   lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
   ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md
+  lib/ready-tasks.sh           — which tracked tasks can run now on each scarce resource; next --resource R picks one
+  lib/notify.sh                — push to the human (Discord, desktop): needs-you / done / info, deduped, open items kept; also a Claude Code hook
+  lib/status-board.sh          — one screen for the human: what needs you, what runs, where each PR stands (program: status_board.py)
+  lib/team-report.sh           — the stand-up per agent session: goal, output, cost, verdict (program: team_report.py)
+  lib/agent-sessions.sh        — the board's config for the two scripts above; their session reader is agent_sessions.py
+  lib/token-meter.sh           — what the tokens bought: one markdown report from local session transcripts (program: token_meter.py)
+  lib/session-brief.sh         — SessionStart / PreCompact hooks: newest handoff doc, main CI; warns when no handoff is dated today
   plans/README.md              — conventions for `dev/plans/<feature>-<YYYY-MM-DD>.md` files
   status/_index.md             — skeleton index of tracked work
 ```

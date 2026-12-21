@@ -153,29 +153,41 @@ check "a locked worktree is kept" 'line_has "keep: $D/wt/locked " "(locked)"'
 check "one a running process names is kept" 'line_has "keep: $D/wt/busy " "in use"'
 check "a process naming a longer path does not make it in use" 'line_has "would remove: $D/wt/bus " "clean and pushed, idle 99h"'
 check "clean, pushed and idle: CLEAN would remove it" 'line_has "would remove: $D/wt/clean-pushed " "clean and pushed, idle 99h"'
-check "uncommitted changes and no pull request: kept" 'line_has "keep: $D/wt/dirty-nopr " "(uncommitted changes)"'
-check "a commit on no remote branch: kept" 'line_has "keep: $D/wt/unpushed " "HEAD is on no remote branch"'
+check "uncommitted changes, no pull request, unchanged 3 days: SCRATCH would remove it" 'line_has "would remove: $D/wt/dirty-nopr " "no pull request, unchanged 99h; would keep its work on archive/wt-dirty-nopr"'
+check "a commit on no remote branch, no pull request: SCRATCH" 'line_has "would remove: $D/wt/unpushed " "no pull request, unchanged"'
 check "a detached worktree at a pushed commit: CLEAN" 'line_has "would remove: $D/wt/detached " "clean and pushed"'
 check "the primary checkout is kept" 'line_has "keep: $D/repo " "primary checkout"'
 check "a folder that is no git checkout, and a link, are not mentioned" '! out_has "$D/wt/plain" && ! out_has "$D/wt/link" && ! out_has "$D/origin.git"'
-check "the summary counts" 'out_has "dry run: would remove 6, kept 7, archive branches would delete 0"'
+check "the summary counts" 'out_has "dry run: would remove 8, kept 5, archive branches would delete 0"'
 check "dry run changed nothing" '[ "$(state)" = "$before" ]'
 check "the busy process is still running" 'kill -0 "$BUSY"'
 
+RUN_ENV="WORKTREE_GC_NOW=$((NOWS + 50 * 3600))" gc --root "$D/wt"
+check "SCRATCH waits three days: at 50 hours both are kept" 'line_has "keep: $D/wt/dirty-nopr " "no pull request, uncommitted changes, unchanged 49h < 3d" && line_has "keep: $D/wt/unpushed " "HEAD is on no remote branch, unchanged 49h < 3d"'
+RUN_ENV="WORKTREE_GC_SCRATCH_DAYS=0" gc --root "$D/wt"
+check "WORKTREE_GC_SCRATCH_DAYS=0 turns SCRATCH off" 'line_has "keep: $D/wt/dirty-nopr " "(uncommitted changes)" && line_has "keep: $D/wt/unpushed " "(HEAD is on no remote branch)"'
+RUN_ENV="FAKE_GH_FAIL=1" gc --root "$D/wt"
+check "gh cannot say whether a pull request exists: SCRATCH is skipped" 'line_has "keep: $D/wt/dirty-nopr " "(uncommitted changes)"'
+UP_HEAD=$(w unpushed rev-parse HEAD)
+DN_HEAD=$(w dirty-nopr rev-parse HEAD)
+check "those dry runs changed nothing" '[ "$(state)" = "$before" ]'
+
 gc --apply --root "$D/wt" --root "$D"
-check "--apply: exit 0, summary" '[ "$RC" -eq 0 ] && out_has "removed 6, kept 7, archive branches deleted 0"'
+check "--apply: exit 0, summary" '[ "$RC" -eq 0 ] && out_has "removed 8, kept 5, archive branches deleted 0"'
+check "SCRATCH: the dirty one is removed, its file kept on the archive, on its own head" 'gone dirty-nopr && [ "$(g show archive/wt-dirty-nopr:wip.txt)" = wip ] && [ "$(g rev-parse archive/wt-dirty-nopr^)" = "$DN_HEAD" ]'
+check "SCRATCH: the unpushed one is removed, its commit kept on the archive" 'gone unpushed && [ "$(branch_at archive/wt-unpushed)" = "$UP_HEAD" ]'
 check "merged and clean: removed, no archive branch" 'gone merged-clean && ! branch_at archive/wt-merged-clean'
 check "merged and dirty: removed" 'gone merged-dirty && line_has "removed: $D/wt/merged-dirty " "kept uncommitted files on archive/wt-merged-dirty"'
 check "the archive holds the new file and the change" '[ "$(g show archive/wt-merged-dirty:notes.txt)" = scratch ] && g show archive/wt-merged-dirty:README | grep -qx changed'
 check "the archive commit sits on the merged head" '[ "$(g rev-parse archive/wt-merged-dirty^)" = "$MD_HEAD" ]'
 check "merged with later commits: removed, archived on the free name" 'gone merged-extra && [ "$(branch_at archive/wt-merged-extra-2)" = "$EXTRA" ] && [ "$(branch_at archive/wt-merged-extra)" = "$(g rev-parse main)" ]'
 check "clean and pushed: removed" 'gone clean-pushed && gone detached && gone bus'
-check "the kept ones are all there" '(for k in reopened kept locked busy dirty-nopr unpushed; do [ -d "$D/wt/$k" ] || exit 1; done)'
+check "the kept ones are all there" '(for k in reopened kept locked busy; do [ -d "$D/wt/$k" ] || exit 1; done)'
 check "the kept ones are untouched" '[ -f "$D/wt/reopened/wip.txt" ] && [ "$(w reopened symbolic-ref --short HEAD)" = b-ro ]'
 check "the branches of removed worktrees stay" 'branch_at b-mc > /dev/null && branch_at b-md > /dev/null'
 check "the symbolic link is untouched" '[ -L "$D/wt/link" ]'
 gc --apply --root "$D/wt"
-check "a second pass removes nothing" 'out_has "removed 0, kept 6"'
+check "a second pass removes nothing" 'out_has "removed 0, kept 4"'
 kill "$BUSY" 2>/dev/null || true
 wait "$BUSY" 2>/dev/null || true
 check "the busy process is gone" '! ps -p "$BUSY" > /dev/null 2>&1'

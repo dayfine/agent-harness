@@ -30,7 +30,8 @@ unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCR
   BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT STATUS_BOARD_NOTIFY \
   BOARD_QUOTA_RUNAWAY_X BOARD_QUOTA_RUNAWAY_HOURS BOARD_QUOTA_ALERT_FAST \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
-  SCARCE_RUN_CONF SCARCE_LEDGER GH HANDOFF_TZ NO_COLOR CLAUDE_CONFIG_DIR FAKE_GH_FAIL
+  SCARCE_RUN_CONF SCARCE_LEDGER GH HANDOFF_TZ NO_COLOR CLAUDE_CONFIG_DIR FAKE_GH_FAIL \
+  BOARD_CLIS BOARD_CODEX_DIR BOARD_CONTEXT_BUDGET_CODEX CODEX_HOME
 mkdir -p "$T/home" "$T/config" "$T/state/agent-harness/beta" "$T/bin" "$T/fake" "$T/sessions"
 export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
 export NOTIFY_DESKTOP=0
@@ -618,6 +619,71 @@ QUOTA_OPTS=""
 quota
 hasnt "the board does not list the alert's item" "$OUT" "[quota-week-"
 is "and has the window once under NEEDS YOU" "$(printf '%s\n' "$OUT" | grep -c 'week FAST: 21% used')" 1
+
+echo "status-board: another CLI (BOARD_CLIS=\"claude codex\")"
+# codex_session <file> <id> <parent> <cwd>: a made-up Codex session file, busy since 5 minutes
+# ago, with one token count (180k context) whose 5-hour window is at 95% and week at 10%.
+codex_session() {
+  mkdir -p "$(dirname "$1")"
+  python3 - "$NOW" "$@" <<'EOF'
+import json, sys, time
+now, out, ident, parent, cwd = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+iso = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago))
+usage = lambda total: {"input_tokens": total - 100, "cached_input_tokens": total // 2, "output_tokens": 100,
+                       "total_tokens": total}
+lines = [{"timestamp": iso(600), "type": "session_meta",
+          "payload": {"id": ident, "cwd": cwd, "timestamp": iso(600), "git": {"branch": "feature/login"},
+                      "parent_thread_id": parent or None}},
+         {"timestamp": iso(300), "type": "event_msg", "payload": {"type": "task_started"}},
+         {"timestamp": iso(200), "type": "event_msg",
+          "payload": {"type": "token_count",
+                      "info": {"total_token_usage": usage(250000), "last_token_usage": usage(180100),
+                               "model_context_window": 258400},
+                      "rate_limits": {"limit_id": "codex",
+                                      "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": now + 3600},
+                                      "secondary": {"used_percent": 10.0, "window_minutes": 10080,
+                                                    "resets_at": now + 500000}}}}]
+with open(out, "w") as f:
+    f.write("".join(json.dumps(line) + "\n" for line in lines))
+EOF
+}
+CX="$T/codex/sessions/2026/01/12"
+codex_session "$CX/rollout-2026-01-12T11-50-00-cx000001.jsonl" cx000001-made-up "" "$T/alpha"
+codex_session "$CX/rollout-2026-01-12T11-50-00-cx000002.jsonl" cx000002-made-up cx000001-made-up "$T/alpha"
+written 100 "$CX/rollout-2026-01-12T11-50-00-cx000001.jsonl"
+written 90 "$CX/rollout-2026-01-12T11-50-00-cx000002.jsonl"
+QUOTA_OPTS=""
+quota BOARD_CODEX_DIR="$T/codex"
+hasnt "without BOARD_CLIS no Codex session or plan is read" "$OUT" "codex"
+quota BOARD_CODEX_DIR="$T/codex" BOARD_CLIS="claude codex"
+has "a line per plan, each named" "$(second)" "QUOTA claude week 21% used"
+has "Codex's 5-hour window, by the same rule" "$OUT" "QUOTA codex 5h 95% used"
+has "and its week" "$OUT" "QUOTA codex week 10% used"
+has "a critical Codex window is under NEEDS YOU" "$(line 'quota  plan')" "codex 5h CRITICAL: 95% used"
+has "a sessions line per CLI" "$OUT" "sessions: codex 1 (written in the last 15 min), 1 sub, 2 OVER 150k"
+has "Claude's line is still there" "$OUT" "sessions: claude 5 main (alive or written in the last 15 min), 1 sub"
+has "the Codex session is listed with its CLI in the label" "$(line 'codex · alpha')" "180k OVER"
+has "busy, with the age of its task" "$(line 'codex · alpha')" "busy 5m"
+has "its project, branch and CLI under it" "$OUT" "alpha  feature/login  codex"
+has "its subagent under it" "$OUT" "- sub: cx000002"
+quota BOARD_CODEX_DIR="$T/codex" BOARD_CLIS="claude codex" BOARD_CONTEXT_BUDGET_CODEX=200000
+hasnt "BOARD_CONTEXT_BUDGET_CODEX is Codex's budget" "$(line 'codex · alpha')" "OVER"
+QUOTA_OPTS=--digest
+quota BOARD_CODEX_DIR="$T/codex" BOARD_CLIS="claude codex"
+has "the digest counts each CLI's sessions" "$OUT" "1 stale; codex 1 session(s), 1 subagent(s), 2 over budget"
+QUOTA_OPTS=--quota-alert
+rm -f "$FAKE/notify.calls"
+quota BOARD_CODEX_DIR="$T/codex" BOARD_CLIS="claude codex"
+has "--quota-alert pushes a Codex window with a key that names the plan" "$(cat "$FAKE/notify.calls")" \
+  "--key quota-codex-5h-$((NOW + 3600))-critical codex 5h CRITICAL: 95% used"
+QUOTA_OPTS=""
+quota BOARD_CODEX_DIR="$T/no-codex" BOARD_CLIS="claude codex"
+has "no Codex folder: no session, exit 0" "$RC: $(line 'sessions: codex')" "0:   sessions: codex none written in the last 15 min"
+quota BOARD_CLIS="claude antigravity"
+has "a CLI with no adapter is a note" "$OUT" "no adapter for antigravity"
+quota BOARD_CODEX_DIR="$T/codex" BOARD_CLIS="codex"
+hasnt "BOARD_CLIS without claude reads no Claude plan" "$OUT" "QUOTA claude"
+hasnt "nor Claude's sessions" "$OUT" "sessions: claude"
 
 echo "status-board: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -337,32 +337,69 @@ for i in 1 2 3 4 5 6; do
   (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource "dev-$i" -- true > "$D/out.$i" 2>&1) &
 done
 wait
+# Said, not checked: whether this shell runs the EXIT trap when a subshell
+# ends. The lock must hold either way (scarce-run.sh, _unlock).
+cat > "$D/trap-probe.sh" <<'PROBE'
+trap 'echo ran >> "$1"' EXIT
+x=$(true); (exit 0); echo a | cat > /dev/null
+[ ! -s "$1" ] && echo "no" || echo "yes"
+PROBE
+echo "  note: this shell runs the EXIT trap in subshells: $("$SH" "$D/trap-probe.sh" "$D/trap-probe.out")"
 check "six launches at once: one header, 18 whole lines" '[ "$(grep -c "^time$(printf "\t")" "$LEDGER")" -eq 1 ] && [ "$(events open)" -eq 6 ] && [ "$(events trial)" -eq 6 ] && [ "$(events close)" -eq 6 ] && fields_ok'
-# The launch that wins holds the resource until the other one has been
-# answered, so the result does not depend on how fast the machine is.
-cat > "$D/hold.sh" <<HOLD
+# Several rounds, each straight after six launches on other resources (the
+# two failures seen in CI came then): losing the lock is a matter of timing.
+for round in 1 2 3; do
+  new "same$round"
+  for i in 1 2 3 4 5 6; do
+    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_LOCK_TRACE="$D/lock.trace" "$SH" "$SR" run --target "cp-$i" --kind verification --resource "dev-$i" -- true > "$D/out.$i" 2>&1) &
+  done
+  wait
+  # The launch that wins holds the resource until the other one has been
+  # answered, so the result does not depend on how fast the machine is.
+  cat > "$D/hold.sh" <<HOLD
 i=0
 while [ ! -e "$D/release" ] && [ "\$i" -lt 60 ]; do i=\$((i + 1)); sleep 1; done
 HOLD
-for i in 1 2; do
-  (
-    rc=0
-    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
-    echo "$rc" > "$D/same.rc.$i"
-  ) &
+  for i in 1 2; do
+    (
+      rc=0
+      (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_LOCK_TRACE="$D/lock.trace" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
+      echo "$rc" > "$D/same.rc.$i"
+    ) &
+  done
+  i=0
+  while [ ! -e "$D/same.rc.1" ] && [ ! -e "$D/same.rc.2" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 1; done
+  : > "$D/release"
+  wait
+  SAME="$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")"
+  check "two launches at once on one resource, round $round: one runs, one is refused" '[ "$SAME" = "0 3 " ]'
+  if [ "$SAME" != "0 3 " ]; then
+    echo "    exit codes: $SAME"
+    for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
+    sed "s/^/    ledger: /" "$LEDGER"
+    sed "s/^/    lock: /" "$D/lock.trace"
+  fi
 done
-i=0
-while [ ! -e "$D/same.rc.1" ] && [ ! -e "$D/same.rc.2" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 1; done
-: > "$D/release"
-wait
-SAME="$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")"
-check "two launches at once on one resource: one runs, one is refused" '[ "$SAME" = "0 3 " ]'
-if [ "$SAME" != "0 3 " ]; then
-  echo "    exit codes: $SAME"
-  for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
-  sed "s/^/    ledger: /" "$LEDGER"
-fi
 
+# The lock taken away (a copy of the script whose _lock never waits): the
+# ledger still lets exactly one of two launches run.
+new nolock
+sed 's/^  until mkdir "\$SCARCE_LEDGER.lock" 2>\/dev\/null; do$/  mkdir -p "$SCARCE_LEDGER.lock"; until true; do/' "$SR" > "$D/sr-nolock.sh"
+NOLOCK_OK=0
+for round in 1 2 3 4 5; do
+  rm -rf "$D/state"
+  for i in 1 2; do
+    (
+      rc=0
+      (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$D/sr-nolock.sh" run --target "cp-$i" --kind baseline --resource bench -- sleep 1) > "$D/nolock.$i" 2>&1 || rc=$?
+      echo "$rc" > "$D/nolock.rc.$i"
+    ) &
+  done
+  wait
+  [ "$(cat "$D/nolock.rc.1" "$D/nolock.rc.2" | sort | tr "\n" " ")" = "0 3 " ] && NOLOCK_OK=$((NOLOCK_OK + 1))
+done
+check "the copy really has no lock" 'grep -q "until true" "$D/sr-nolock.sh"'
+check "no lock at all, five rounds of two launches: one runs, one is refused each time" '[ "$NOLOCK_OK" -eq 5 ]'
 echo "scarce-run: what the command started is stopped too"
 # The command leaves a child behind and waits on it; the child is listed for
 # the cleanup trap. gone FILE: the pid in FILE ends within 10 s.

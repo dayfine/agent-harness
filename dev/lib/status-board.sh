@@ -18,7 +18,8 @@
 #                 the pace, the projected end and the reset time:
 #                   notify.sh send --kind needs-you --project quota \
 #                     --key quota-<week|5h>-<reset time, epoch to the minute>-<state> TEXT
-#                 where a runaway's key ends -runaway-<YYYYMMDD>. What notify.sh answered is
+#                 where a runaway's key ends -runaway-<YYYYMMDD>; another CLI's window has the
+#                 plan in its key (quota-codex-5h-...). What notify.sh answered is
 #                 printed. With no such window nothing is sent or printed. notify.sh keeps the
 #                 item open, so each state of a window is pushed once, a runaway at most once
 #                 a day. Exit 0 either way.
@@ -42,6 +43,20 @@
 # its age). A pace needs 10 minutes behind it; before that the window is ok. A window whose
 # reset time has passed is shown as reset, at 0%. The log is written by a status line script;
 # with no log there is no line.
+# With another CLI in BOARD_CLIS there is a line per plan and every line names its plan:
+#   QUOTA claude week 21% used, ...
+#   QUOTA codex 5h 32% used, ...
+# Another CLI's readings come from its adapter (below), by the same rule and states.
+#
+# Other agent CLIs. BOARD_CLIS lists the CLIs this machine runs (default "claude"; e.g.
+# "claude codex"). Claude Code is read as below; another CLI by its adapter,
+# dev/lib/agent_sessions_<cli>.py (agent_sessions.py, "other agent CLIs", has the contract;
+# today: codex, dev/lib/agent_sessions_codex.py). Its sessions written in the last
+# BOARD_SESSION_WINDOW_MIN minutes are listed among Claude's, labelled "<cli> · <project> ·
+# <name>", with the CLI in place of "main" under them and a subagent under its parent;
+# RUNNING has a "sessions:" line per CLI. A field the CLI does not record is "?". A CLI with no
+# adapter, or whose files surprise its adapter, is a note under NEEDS YOU, never an error.
+# Without "claude" in the list, Claude's sessions and plan are not read.
 #
 # Sections. One whose source is absent is one "skipped" line, never an error.
 #   NEEDS YOU       open items of the attention file (notify.sh), targets parked in a
@@ -84,6 +99,9 @@
 #                             ${XDG_STATE_HOME:-~/.local/state}/agent-harness/quota-log.tsv)
 #   BOARD_QUOTA_CRITICAL_HOURS  CRITICAL when a window runs out within this many hours (12)
 #   BOARD_QUOTA_CRITICAL_PCT    CRITICAL at this percentage used (90)
+#   BOARD_CLIS                the agent CLIs to read: claude, codex (claude)
+#   BOARD_CODEX_DIR           Codex's folder (default CODEX_HOME, else ~/.codex)
+#   BOARD_CONTEXT_BUDGET_CODEX  the context budget of Codex sessions (BOARD_CONTEXT_BUDGET)
 #
 # Scarce-run ledger of a project, found as dev/lib/scarce-run.sh finds it: SCARCE_LEDGER from
 # its dev/scarce-run.conf (or the file SCARCE_RUN_CONF names; a linked worktree falls back to

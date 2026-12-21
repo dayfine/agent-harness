@@ -7,7 +7,8 @@
 # optional, and one that is set in the environment wins over this file.
 
 # The projects on the board: absolute roots, one per line. A linked worktree may be listed
-# as its own project. Default: only the repo the script lives in.
+# as its own project. Default: only the repo the script lives in. The team report's lane table
+# reads every worktree of each project listed here (none when the list is empty).
 BOARD_PROJECTS="
 $HOME/src/alpha
 $HOME/src/beta
@@ -54,10 +55,21 @@ $HOME/src/beta
 #BOARD_QUOTA_RUNAWAY_HOURS=3
 #BOARD_QUOTA_ALERT_FAST=0
 
+# The agent CLIs this machine runs, read by the board and the report (default claude). Each
+# one but claude has an adapter, dev/lib/agent_sessions_<cli>.py; today there is codex, which
+# reads the session files of OpenAI's Codex CLI (never its credentials) for its sessions and
+# its plan's 5-hour and weekly windows. With more than one, each QUOTA line names its plan and
+# token totals are given per CLI, never added together. A CLI left out is not read at all.
+#BOARD_CLIS="claude codex"
+# Codex's folder (default CODEX_HOME, else ~/.codex), and the context budget of its sessions
+# (default BOARD_CONTEXT_BUDGET).
+#BOARD_CODEX_DIR="$HOME/.codex"
+#BOARD_CONTEXT_BUDGET_CODEX=150000
+
 # ---- dev/lib/team-report.sh ----
 # The report reads the session folders, BOARD_SESSION_WINDOW_MIN, BOARD_CONTEXT_BUDGET,
-# BOARD_GH_CACHE_SEC and the BOARD_QUOTA_ variables above, and the thresholds of its verdicts
-# below.
+# BOARD_GH_CACHE_SEC, the BOARD_QUOTA_ variables and the CLI settings above, and the
+# thresholds of its verdicts below.
 
 # Names for sessions, on the board and in the report: lines "SESSION-ID-PREFIX<TAB>LABEL"
 # (a prefix of 6 characters or more; "#" comments). Without a line here a session is named by

@@ -78,6 +78,9 @@
 #   NOTIFY_DISCORD_MENTION       e.g. <@USER_ID>; put in front of needs-you messages only, and
 #                                only then is that one user allowed to be pinged
 #   NOTIFY_DESKTOP               needs-you (default) | all | 0
+#   NOTIFY_DISCORD_LINK_PREVIEWS 1 to let Discord show a preview card under each link. By default
+#                                every link in the plain line is written <URL> (and [text](<URL>)),
+#                                which Discord shows as a link with no card.
 #   NOTIFY_QUIET_MIN             default for --quiet-min (30)
 #   NOTIFY_SESSIONS_DIR          the agent CLI's live registry, for the hook's link (default
 #                                ${CLAUDE_CONFIG_DIR:-~/.claude}/sessions)
@@ -96,6 +99,7 @@ SESSIONS_DIR=${NOTIFY_SESSIONS_DIR:-${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/sess
 CURL=${NOTIFY_CURL:-curl}
 PYTHON=${NOTIFY_PYTHON:-python3}
 QUIET_DEFAULT=${NOTIFY_QUIET_MIN:-30}
+case ${NOTIFY_DISCORD_LINK_PREVIEWS:-0} in 1|on|yes) QUOTE_LINKS=0 ;; *) QUOTE_LINKS=1 ;; esac
 NOW=${NOTIFY_NOW:-$(date +%s)}
 TEXT_MAX=400        # characters of text kept in the attention file
 DESKTOP_MAX=240     # characters of text in a desktop notification
@@ -191,9 +195,12 @@ _project_of() {
 
 # The JSON body is built by python3 or jq from arguments and stdin, never by pasting strings.
 PY_BODY='
-import json, sys
-head, mention, uid = sys.argv[1:4]
+import json, re, sys
+head, mention, uid, quote = sys.argv[1:5]
 text = sys.stdin.buffer.read().decode("utf-8", "replace")
+if quote == "1":
+    text = re.sub(r"\]\((https?://[^\s)<>]+)\)", r"](<\1>)", text)
+    text = re.sub(r"(?<!<)(https?://[^\s<>)\]]*[^\s<>)\].,;:!?])", r"<\1>", text)
 content = ((mention + " ") if mention else "") + head + text
 if not mention:
     allowed = {"parse": []}
@@ -265,8 +272,12 @@ if total > 6000:
 body.setdefault("allowed_mentions", {"parse": []})
 json.dump(body, sys.stdout)
 '
-# shellcheck disable=SC2016  # $head, $mention and $uid are jq's variables, not the shell's
+# shellcheck disable=SC2016  # $head, $mention, $uid and $quote are jq's variables, not the shell's
 JQ_BODY='
+(if $quote == "1" then
+   gsub("\\]\\((?<u>https?://[^\\s)<>]+)\\)"; "](<\(.u)>)")
+   | gsub("(?<!<)(?<u>https?://[^\\s<>)\\]]*[^\\s<>)\\].,;:!?])"; "<\(.u)>")
+ else . end) |
 { content: (((if $mention != "" then $mention + " " else "" end) + $head + .)[0:1900]),
   allowed_mentions: (if $mention == "" then {parse: []}
                      elif $uid != "" then {users: [$uid]}
@@ -325,9 +336,9 @@ EOF
   if [ -s "$body" ]; then
     :
   elif command -v "$PYTHON" >/dev/null 2>&1; then
-    printf '%s' "$3" | "$PYTHON" -I -c "$PY_BODY" "$1" "$2" "$uid" > "$body" 2>/dev/null
+    printf '%s' "$3" | "$PYTHON" -I -c "$PY_BODY" "$1" "$2" "$uid" "$QUOTE_LINKS" > "$body" 2>/dev/null
   elif command -v jq >/dev/null 2>&1; then
-    printf '%s' "$3" | jq -Rs --arg head "$1" --arg mention "$2" --arg uid "$uid" "$JQ_BODY" > "$body" 2>/dev/null
+    printf '%s' "$3" | jq -Rs --arg head "$1" --arg mention "$2" --arg uid "$uid" --arg quote "$QUOTE_LINKS" "$JQ_BODY" > "$body" 2>/dev/null
   else
     rm -f "$body"
     echo "skipped (neither python3 nor jq to build the JSON)"

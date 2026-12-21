@@ -6,7 +6,7 @@
 #       Look at every git worktree directly under each root and print one line per decision.
 #       A dry run by default: --apply removes and deletes. Never touched: a path in the keep
 #       file, a locked worktree, one whose path is on a running process's command line (ps),
-#       and a primary checkout. Two rules remove a worktree, always through
+#       and a primary checkout. Three rules remove a worktree, always through
 #       `git worktree remove --force`:
 #       MERGED  its branch has a merged pull request on its GitHub origin and no open one, and
 #               it has been idle WORKTREE_GC_MERGED_HOURS. Dirty or not: what the merged pull
@@ -14,6 +14,12 @@
 #               on a local branch archive/wt-<folder> (archive/wt-<folder>-2 when that name holds
 #               something else). If that fails, or a submodule has changes, it is kept.
 #       CLEAN   nothing uncommitted, HEAD on a remote branch, idle WORKTREE_GC_IDLE_HOURS.
+#       SCRATCH no pull request was ever opened from its branch, or only closed ones (so neither
+#               rule above will ever fit), and it has uncommitted files or HEAD is on no remote
+#               branch, and nothing in it changed for WORKTREE_GC_SCRATCH_DAYS: idle as below,
+#               and no changed or untracked file is newer either. What it holds is first kept on
+#               archive/wt-<folder> as under MERGED. Skipped when gh cannot say whether a pull
+#               request exists. WORKTREE_GC_SCRATCH_DAYS=0 turns the rule off.
 #       Then local archive/wt-* branches whose last commit is older than
 #       WORKTREE_GC_ARCHIVE_DAYS are deleted, in every repository a root showed. The last line
 #       counts what was removed (or would be) and kept. Exit 0; 4 on a usage error.
@@ -41,6 +47,7 @@
 #                             (default ~/.config/agent-harness/keep-worktrees.txt)
 #   WORKTREE_GC_MERGED_HOURS  idle hours before the MERGED rule (default 2)
 #   WORKTREE_GC_IDLE_HOURS    idle hours before the CLEAN rule (default 24)
+#   WORKTREE_GC_SCRATCH_DAYS  days with no change before the SCRATCH rule (default 3; 0 = off)
 #   WORKTREE_GC_ARCHIVE_DAYS  age in days at which an archive/wt-* branch goes (default 30)
 #   WORKTREE_GC_GH            the gh program (default: gh on PATH)
 #   MACHINE_DISK_BUDGETS      one "FOLDER GIGABYTES" per line (also read by machine-watch.sh)
@@ -86,10 +93,11 @@ _load_conf() {
   KEEP_FILE=${WORKTREE_GC_KEEP:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-harness/keep-worktrees.txt}
   MERGED_HOURS=${WORKTREE_GC_MERGED_HOURS:-2}
   IDLE_HOURS=${WORKTREE_GC_IDLE_HOURS:-24}
+  SCRATCH_DAYS=${WORKTREE_GC_SCRATCH_DAYS:-3}
   ARCHIVE_DAYS=${WORKTREE_GC_ARCHIVE_DAYS:-30}
   NOW=${WORKTREE_GC_NOW:-$(date +%s)}
-  for v in "$MERGED_HOURS" "$IDLE_HOURS" "$ARCHIVE_DAYS" "$NOW"; do
-    _is_number "$v" || _die "WORKTREE_GC_MERGED_HOURS, _IDLE_HOURS, _ARCHIVE_DAYS and _NOW must be whole numbers"
+  for v in "$MERGED_HOURS" "$IDLE_HOURS" "$SCRATCH_DAYS" "$ARCHIVE_DAYS" "$NOW"; do
+    _is_number "$v" || _die "WORKTREE_GC_MERGED_HOURS, _IDLE_HOURS, _SCRATCH_DAYS, _ARCHIVE_DAYS and _NOW must be whole numbers"
   done
   MACHINE_DISK_BUDGETS=${MACHINE_DISK_BUDGETS:-}
   DU_CACHE=${WORKTREE_GC_DU_CACHE:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/machine-du-cache.tsv}
@@ -162,7 +170,7 @@ _archive() { # worktree gitdir folder-name dirty(1 or empty)
     cp "$2/index" "$idx" 2>/dev/null || :
     GIT_INDEX_FILE=$idx git -C "$1" add -A > /dev/null 2>&1 || return 1
     tree=$(GIT_INDEX_FILE=$idx git -C "$1" write-tree) || return 1
-    msg="archive: leftovers of worktree $3 (its pull request was merged)"
+    msg="archive: leftovers of worktree $3 (${ARCHIVE_WHY:-its pull request was merged})"
     if git -C "$1" var GIT_COMMITTER_IDENT > /dev/null 2>&1; then
       commit=$(git -C "$1" commit-tree "$tree" -p "$commit" -m "$msg") || return 1
     else
@@ -255,7 +263,7 @@ _decide() { # worktree
         _say "note: gh failed for $wt: the MERGED rule is skipped for it"
       fi
     elif [ "$rc" -ne 0 ]; then
-      pr=none
+      pr=unasked   # origin is not on GitHub: nobody can say whether a pull request exists
     fi
   fi
   case "$pr" in
@@ -301,13 +309,49 @@ _decide() { # worktree
   esac
   [ "$MODE" = gc ] || return 0
 
-  # CLEAN
+  # CLEAN, and SCRATCH for what CLEAN can never take
   why=
   [ "$pr" != open ] || why="open pull request; "
-  if [ -n "$dirty" ]; then
-    _keep "$wt" "${why}uncommitted changes"
-  elif [ -z "$(git -C "$wt" branch -r --contains HEAD 2>/dev/null | head -n 1)" ]; then
-    _keep "$wt" "${why}HEAD is on no remote branch"
+  unpushed=
+  [ -n "$(git -C "$wt" branch -r --contains HEAD 2>/dev/null | head -n 1)" ] || unpushed=1
+  if [ -n "$dirty" ] || [ -n "$unpushed" ]; then
+    holds="uncommitted changes"
+    [ -n "$dirty" ] || holds="HEAD is on no remote branch"
+    if [ "$pr" != none ] || [ "$SCRATCH_DAYS" -eq 0 ]; then
+      _keep "$wt" "$why$holds"
+      return 0
+    fi
+    # The newest changed or untracked file counts here: three days must pass with no edit.
+    still=$idle
+    if [ -n "$dirty" ]; then
+      m=$(cd "$wt" 2>/dev/null && git ls-files -z -m -o --exclude-standard 2>/dev/null \
+        | head -c 200000 | tr '\0' '\n' | while IFS= read -r f; do
+          [ -e "$f" ] && _mtime "$f"
+        done | sort -n | tail -n 1)
+      if _is_number "$m" && [ "$m" -gt "$newest" ]; then
+        still=$(( (NOW - m) / 3600 ))
+        [ "$still" -ge 0 ] || still=0
+      fi
+    fi
+    sub_dirty=$(printf '%s\n' "$status" | awk '$1 ~ /^[12]$/ && $3 ~ /^S(.M|..U)/ { print $NF; exit }')
+    if [ "$still" -lt $((SCRATCH_DAYS * 24)) ]; then
+      _keep "$wt" "no pull request, $holds, unchanged ${still}h < ${SCRATCH_DAYS}d"
+    elif [ -n "$sub_dirty" ]; then
+      _keep "$wt" "no pull request, but submodule $sub_dirty has changes that cannot be archived"
+    elif [ "$APPLY" -eq 0 ]; then
+      REMOVED=$((REMOVED + 1))
+      _say "would remove: $wt (no pull request, unchanged ${still}h; would keep its work on archive/wt-$name)"
+    else
+      ARCHIVED=
+      if ! ARCHIVE_WHY="no pull request, unchanged ${SCRATCH_DAYS} days" _archive "$wt" "$gitdir" "$name" "$dirty" 2>/dev/null; then
+        _keep "$wt" "no pull request, but archiving its work failed"
+      elif _remove "$common" "$wt"; then
+        REMOVED=$((REMOVED + 1))
+        _say "removed: $wt (no pull request, unchanged ${still}h; kept its work on $ARCHIVED)"
+      else
+        _keep "$wt" "git worktree remove failed: $REMOVE_ERR; its work is on $ARCHIVED"
+      fi
+    fi
   elif [ "$idle" -lt "$IDLE_HOURS" ]; then
     _keep "$wt" "${why}clean and pushed, idle ${idle}h < ${IDLE_HOURS}h"
   elif [ "$APPLY" -eq 0 ]; then
