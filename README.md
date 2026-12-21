@@ -61,6 +61,8 @@ dev/
   lib/heavy-run.sh             — heavy-job launcher: slots, low priority, own process group, stops the group at the end; list, reap
   lib/machine-watch.sh         — processor and memory per agent session, orphans, disk and load limits; --alert pushes (program: machine_watch.py)
   lib/lane-run.sh              — launcher for unattended runs of another agent CLI: one slot per plan, runs log, notify at the end or when quiet; list, reap
+  lib/worktree-gc.sh           — removes finished worktrees (PR merged, clean and pushed, or scratch unchanged 3 days; leftovers archived), expires archive branches; dry run unless --apply; check-add for the hook
+  lib/worktree-add-hook.sh     — PreToolUse hook: refuses `git worktree add` while a MACHINE_DISK_BUDGETS folder is over budget
   scarce-run.conf.example      — example config for the two scripts above
   lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
   ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md
