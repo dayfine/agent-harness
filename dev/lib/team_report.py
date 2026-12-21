@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True      # import leaves no __pycache__ beside the ha
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_sessions  # noqa: E402
 from agent_sessions import *  # noqa: E402,F401,F403  # the shared reader, as one program
+import lanes  # noqa: E402
 
 import collections, tempfile, textwrap, zlib
 
@@ -19,6 +20,9 @@ agent_sessions.PROG = PROG
 WIDTH = 100                 # columns of the text format
 LABEL = 10                  # width of a label in a session's block
 TABLE_MILESTONES = 10       # columns MILESTONES keeps at least; SESSION has the rest and wraps
+LANE_FIXED = (("COMMITS", 7), ("PRS OPENED", 6), ("PRS MERGED", 6), ("RUNS", 7))
+LANE_LABEL = 28             # columns of a lane's label at most, and of its branch
+LANE_BRANCH = 22
 TABLE_FIXED = (("VERDICT", 14), ("TOKENS", 6), ("CALLS", 6), ("CTX", 6), ("PRS OPENED", 6), ("PRS MERGED", 6),
                ("COMMITS", 7))
 ANSI = {"red": "\033[31m", "amber": "\033[33m", "green": "\033[32m", "grey": "\033[2m"}
@@ -30,6 +34,8 @@ EMBED_TEXT = 4000           # a description: Discord allows 4,096
 EMBED_LABEL = 80            # characters of a label in the embed that only names sessions
 EMBED_ABOUT = 160           # characters of a session's goal or recap
 EMBED_NEEDS = 300           # characters of what a session needs from the human
+EMBED_LANE = 200            # characters of one lane's line in the lanes card
+EMBED_LANES = 1200          # characters of the lanes card: what the session cards cannot use
 EMBED_COLOURS = {"red": 0xED4245, "amber": 0xF0B232, "green": 0x57F287, "grey": 0x95A5A6}
 EMBED_ORDER = ("waiting on you", "spinning", "stale", "idle-burn", "no output")
 NAME_GOAL = 60              # characters of a goal in the names listing
@@ -72,6 +78,9 @@ CHECK_DAYS = 7              # days of the human's table in milestones --check
 CI = {"SUCCESS": "ok", "FAILURE": "fail", "ERROR": "fail", "PENDING": "run", "EXPECTED": "run"}
 PR_QUERY = ("number state isDraft title createdAt mergedAt closedAt "
             "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }")
+LANE_PR_QUERY = "nodes { number createdAt mergedAt headRepositoryOwner { login } }"
+LANE_PRS_ASKED = 20         # PRs of one branch asked of GitHub, the newest first
+LANE_BRANCHES_ASKED = 60    # branches of one project asked in one gh call
 
 
 def clock():
@@ -352,7 +361,7 @@ def commits_since(top, branch, start):
     if not top or not branch or branch == "HEAD":
         return None
     if (top, branch) not in _commits:
-        base = git(top, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+        base = lanes.default_base(top)
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start))
         out = git(top, "rev-list", "--count", "--no-merges", "--since=" + stamp, branch,
                   *(["--not", base, "--"] if base and base != branch else ["--"]))
@@ -435,15 +444,15 @@ def runs_of(session_id, tops, start):
     return runs
 
 
-def pr_facts(repository, numbers, hosts, cache_sec):
-    """({number: state, draft, ci, title and the times of a PR}, why not): one gh call for the
-    PRs of one repository, reused for cache_sec seconds."""
+def gh_repository(repository, fields, variables, hosts, cache_sec, kind="team-report"):
+    """(the repository object of one GraphQL query, None) or (None, why not): fields are the
+    query's selections in repository(owner, name), variables {name: string} the String!
+    variables they use. One gh call, its answer reused for cache_sec seconds."""
     if repository.count("/") != 1:
-        return {}, "not an owner/name repository"
-    numbers = sorted(numbers, reverse=True)[:PR_ASKED]
+        return None, "not an owner/name repository"
     cache_dir = os.path.join(STATE_DIR, "board-cache")
-    name = "team-report~%s~%08x.json" % (re.sub(r"[^A-Za-z0-9._-]+", "_", repository),
-                                         zlib.crc32(repr(numbers).encode()) & 0xffffffff)
+    name = "%s~%s~%08x.json" % (kind, re.sub(r"[^A-Za-z0-9._-]+", "_", repository),
+                                zlib.crc32(repr((fields, sorted(variables.items()))).encode()) & 0xffffffff)
     cache = os.path.join(cache_dir, name)
     answer = None
     try:
@@ -452,30 +461,44 @@ def pr_facts(repository, numbers, hosts, cache_sec):
                 answer = json.load(f)
     except (OSError, ValueError):
         pass
+    if isinstance(answer, dict):
+        return answer, None
+    owner, repo = repository.split("/")
+    query = "query($owner: String!, $name: String!%s) { repository(owner: $owner, name: $name) { %s } }" % (
+        "".join(", $%s: String!" % key for key in sorted(variables)), fields)
+    host = next((h for h in hosts if h and h != "github.com"), None)
+    code, out, err = run([GH, "api", "graphql"] + (["--hostname", host] if host else [])
+                         + ["-f", "query=" + query, "-f", "owner=" + owner, "-f", "name=" + repo]
+                         + [arg for key in sorted(variables) for arg in ("-f", "%s=%s" % (key, variables[key]))],
+                         timeout=30)
+    if code is None:
+        return None, "gh " + err
+    try:    # gh exits 1 when one number is no PR, and still prints the others
+        answer = json.loads(out)["data"]["repository"]
+    except (ValueError, KeyError, TypeError):
+        answer = None
     if not isinstance(answer, dict):
-        owner, repo = repository.split("/")
-        query = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { %s } }" \
-            % " ".join("p%d: pullRequest(number: %d) { %s }" % (n, n, PR_QUERY) for n in numbers)
-        host = next((h for h in hosts if h and h != "github.com"), None)
-        code, out, err = run([GH, "api", "graphql"] + (["--hostname", host] if host else [])
-                             + ["-f", "query=" + query, "-f", "owner=" + owner, "-f", "name=" + repo], timeout=30)
-        if code is None:
-            return {}, "gh " + err
-        try:    # gh exits 1 when one number is no PR, and still prints the others
-            answer = json.loads(out)["data"]["repository"]
-        except (ValueError, KeyError, TypeError):
-            answer = None
-        if not isinstance(answer, dict):
-            return {}, "gh error: " + cut((err.strip().splitlines() or ["exit %s" % code])[0], 80)
-        try:
-            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-            os.makedirs(cache_dir, mode=0o700, exist_ok=True)
-            scratch = "%s.%d.tmp" % (cache, os.getpid())
-            with open(scratch, "w", encoding="utf-8") as f:
-                json.dump(answer, f)
-            os.replace(scratch, cache)
-        except OSError:
-            pass
+        return None, "gh error: " + cut((err.strip().splitlines() or ["exit %s" % code])[0], 80)
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+        scratch = "%s.%d.tmp" % (cache, os.getpid())
+        with open(scratch, "w", encoding="utf-8") as f:
+            json.dump(answer, f)
+        os.replace(scratch, cache)
+    except OSError:
+        pass
+    return answer, None
+
+
+def pr_facts(repository, numbers, hosts, cache_sec):
+    """({number: state, draft, ci, title and the times of a PR}, why not): one gh call for the
+    PRs of one repository, reused for cache_sec seconds."""
+    numbers = sorted(numbers, reverse=True)[:PR_ASKED]
+    answer, failed = gh_repository(repository, " ".join("p%d: pullRequest(number: %d) { %s }" % (n, n, PR_QUERY)
+                                                        for n in numbers), {}, hosts, cache_sec)
+    if failed:
+        return {}, failed
     facts = {}
     for pr in answer.values():
         if not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
@@ -488,6 +511,53 @@ def pr_facts(repository, numbers, hosts, cache_sec):
                                "ci": CI.get(rollup, "none"), "title": pr.get("title") or "",
                                "created": parse_time(pr.get("createdAt")), "merged": parse_time(pr.get("mergedAt"))}
     return facts, None
+
+
+def lane_launches(main):
+    """The scarce-run launches of a project's ledger for lanes.find(), None with no ledger."""
+    facts = ledger_facts(main)
+    return None if facts is None else list(facts[0].values())
+
+
+def lane_who(report):
+    """A session as a lane names it: "<cli>:<its label without the CLI and project in front>"."""
+    cli, name = report.get("cli") or "claude", tidy(report["name"])
+    for lead in (cli, report["row"].get("home")):
+        if lead and name.lower().startswith(lead.lower() + " \u00b7 "):
+            name = name[len(lead) + 3:]
+    return "%s:%s" % (cli, name)
+
+
+def lane_pr_reader(skipped, cache_sec):
+    """prs_of(main, branches) for lanes.find(): the PRs whose head is each branch, in the
+    repository of the project's origin remote, by one gh call per project; PRs from a fork's
+    branch of the same name are left out."""
+    def prs_of(main, branches):
+        if skipped:
+            return None, skipped
+        host, repository = lanes.remote_repository(git(main, "remote", "get-url", "origin"))
+        if not repository:
+            return None, "no GitHub remote named origin"
+        branches = branches[:LANE_BRANCHES_ASKED]
+        variables = dict(("b%d" % i, branch) for i, branch in enumerate(branches))
+        answer, failed = gh_repository(repository, " ".join("b%d: pullRequests(headRefName: $b%d, first: %d, orderBy: "
+                                                            "{field: CREATED_AT, direction: DESC}) { %s }"
+                                                            % (i, i, LANE_PRS_ASKED, LANE_PR_QUERY)
+                                                            for i in range(len(branches))),
+                                       variables, [host], cache_sec, "team-report-lanes")
+        if failed:
+            return None, failed
+        owner, found = repository.split("/")[0].lower(), {}
+        for i, branch in enumerate(branches):
+            nodes = (answer.get("b%d" % i) or {}).get("nodes") if isinstance(answer.get("b%d" % i), dict) else None
+            found[branch] = []
+            for pr in nodes if isinstance(nodes, list) else []:
+                head = (pr.get("headRepositoryOwner") or {}).get("login") if isinstance(pr, dict) else None
+                if isinstance(pr, dict) and isinstance(pr.get("number"), int) and (not head or head.lower() == owner):
+                    found[branch].append({"number": pr["number"], "created": parse_time(pr.get("createdAt")),
+                                          "merged": parse_time(pr.get("mergedAt"))})
+        return found, None
+    return prs_of
 
 
 # ---------- milestones: what each project counts as progress ----------
@@ -973,9 +1043,15 @@ def gather(opts, now):
     reports.sort(key=lambda r: (RANK[r["verdict"]], VERDICTS.index(r["verdict"]) if RANK[r["verdict"]] == 1 else 0,
                                 -r["cost"]["tokens"], r["name"]))
     waste = max(reports, key=lambda r: r["cost"]["idle_tokens"]) if reports else None
+    lane_facts = None
+    if lanes.listed_projects():
+        lane_facts = lanes.find(lanes.listed_projects(), start, now, launches_of=lane_launches,
+                                prs_of=lane_pr_reader(skipped, rule["cache"]),
+                                sessions=[(lane_who(r), sorted(r["worktrees"]) + [r["row"].get("cwd") or ""]) for r in reports])
+        notes += lane_facts["notes"]
     claude = [r for r in reports if not r.get("cli")]
     team = {"now": now, "hours": opts.hours, "start": start, "budget": rule["budget"], "reports": reports, "notes": notes,
-            "quota": quota, "milestones": milestones,
+            "quota": quota, "milestones": milestones, "lanes": lane_facts,
             "waste": waste if waste and waste["cost"]["idle_tokens"] else None,
             "calls": sum(r["cost"]["calls"] for r in claude), "tokens": sum(r["cost"]["tokens"] for r in claude),
             "others": other_clis(), "by_cli": collections.OrderedDict()}
@@ -1187,6 +1263,99 @@ def cap_note(report, team):
     return "the window was cut by REPORT_TAIL_MB: the counts cover %s of the %gh" % (covered, team["hours"])
 
 
+# ---------- lanes: what each worktree delivered, whoever worked in it ----------
+
+def lane_label(lane):
+    """project · worktree folder, or the folder alone when it starts with the project's name."""
+    name = lane["name"]
+    return name if name.lower().startswith(lane["project"].lower()) else "%s \u00b7 %s" % (lane["project"], name)
+
+
+def lane_numbers(lane):
+    """(commits, PRs opened, PRs merged, runs passed/total) of a lane as text: "?" for what
+    was not read, "-" for runs when the project has no ledger."""
+    prs, runs = lane["prs"], lane["runs"]
+    return ("?" if lane["commits"] is None else str(len(lane["commits"])),
+            "?" if prs is None else str(len(prs["opened"])), "?" if prs is None else str(len(prs["merged"])),
+            "-" if runs is None else "%d/%d" % (runs["pass"], sum(runs.values())))
+
+
+def lane_sessions(lane):
+    return ", ".join(lane["sessions"]) or "-"
+
+
+def lanes_line(team):
+    """The header's line about lanes: what the lanes with work delivered together, each thing
+    once; None when BOARD_PROJECTS names no project."""
+    if team["lanes"] is None:
+        return None
+    total = team["lanes"]["totals"]
+    if not total["lanes"]:
+        return "no lane with work in the window"
+    runs = "%d of %s passed" % (total["pass"], some(total["runs"], "run")) if total["runs_known"] else "runs - (no ledger)"
+    return "%s with work: %s%s, %s, %s; lanes without a known session: %d" % (
+        some(total["lanes"], "lane"), some(total["commits"], "commit"), "" if total["commits_known"] else " (+?)",
+        "PRs %d opened, %d merged" % (total["opened"], total["merged"]) if total["prs_known"] else "PRs ?",
+        runs, sum(1 for lane in team["lanes"]["lanes"] if not lane["sessions"]))
+
+
+def lane_table(team):
+    """A row per lane with work: LANE, BRANCH, COMMITS, PRS OPENED, PRS MERGED, RUNS (passed
+    of all trials), SESSIONS, within WIDTH columns. Sessions that do not fit their column are
+    counted there and named on the lines below the row."""
+    rows = [(tidy(lane_label(lane)), tidy(lane["branch"] or "(detached)")) + lane_numbers(lane)
+            + (tidy(lane_sessions(lane)), len(lane["sessions"])) for lane in team["lanes"]["lanes"]]
+    fixed = sum(width + 2 for _, width in LANE_FIXED)
+    label = min(max([len("LANE")] + [columns(row[0]) for row in rows]), LANE_LABEL)
+    branch = min(max([len("BRANCH")] + [columns(row[1]) for row in rows]), LANE_BRANCH)
+    room = WIDTH - fixed - label - branch - 4
+    over = "  ".join([cell("", label), cell("", branch)]
+                     + [cell(head.split(" ")[0] if len(head) > width else "", width, True) for head, width in LANE_FIXED])
+    under = [head.split(" ", 1)[-1] if len(head) > width else head for head, width in LANE_FIXED]
+    out = [over.rstrip(), "  ".join([cell("LANE", label), cell("BRANCH", branch)]
+                                    + [cell(head, width, True) for head, (_, width) in zip(under, LANE_FIXED)] + ["SESSIONS"])]
+    for row in rows:
+        named = columns(row[6]) <= room
+        out.append("  ".join([cell(row[0], label), cell(row[1], branch)]
+                             + [cell(text, width, True) for text, (_, width) in zip(row[2:6], LANE_FIXED)]
+                             + [row[6] if named else clip(some(row[7], "session") + ":", room)]).rstrip())
+        out += [] if named else ["    " + line for line in textwrap.wrap(row[6], WIDTH - 4)]
+    return out
+
+
+def lanes_markdown(team):
+    out = ["", "| Project | Lane | Branch | Commits | PRs opened | PRs merged | Runs | Sessions |",
+           "|:--|:--|:--|--:|--:|--:|--:|:--|"]
+    for lane in team["lanes"]["lanes"]:
+        out.append("| %s | %s | `%s` | `%s` | `%s` | `%s` | `%s` | %s |" % tuple(
+            [tidy(lane["project"]).replace("|", "\\|"), tidy(lane["name"]).replace("|", "\\|"),
+             tidy(lane["branch"] or "(detached)")] + list(lane_numbers(lane))
+            + [tidy(lane_sessions(lane)).replace("|", "\\|")]))
+    return out
+
+
+def lanes_embed(team):
+    """The Discord card of the lanes with work, a line each; None with no lane with work."""
+    if team["lanes"] is None or not team["lanes"]["lanes"]:
+        return None
+    lines = []
+    for lane in team["lanes"]["lanes"]:
+        commits, opened, merged, runs = lane_numbers(lane)
+        lines.append(cut("**%s** `%s` \u00b7 %s commits \u00b7 %s opened \u00b7 %s merged \u00b7 runs %s \u00b7 %s" % (
+            lane_label(lane), lane["branch"] or "(detached)", commits, opened, merged, runs,
+            lane_sessions(lane) if lane["sessions"] else "no known session"), EMBED_LANE))
+    title = "Lanes \u00b7 %d with work" % len(lines)
+    more = "and %d more in the full report"
+    kept = []
+    for line in lines:
+        if len("\n".join(kept + [line])) > EMBED_LANES - len(title) - len(more):
+            break
+        kept.append(line)
+    if len(kept) < len(lines):
+        kept.append(more % (len(lines) - len(kept)))
+    return {"title": title, "description": "\n".join(kept), "color": EMBED_COLOURS["grey"]}
+
+
 def stamp(now, zone="%Z"):
     return time.strftime("%Y-%m-%d %H:%M " + zone, time.localtime(now)).strip()
 
@@ -1251,8 +1420,12 @@ def as_text(team, colour=False):
     out += field("waste", waste_line(team)) + field("context", context_line(team))
     for label, text in milestone_header(team):
         out.append(clip("  %s: %s" % (label, text), WIDTH))
+    if lanes_line(team):
+        out += field("lanes", lanes_line(team))
     if team["reports"]:
         out += [""] + table(team, colour)
+    if team["lanes"] and team["lanes"]["lanes"]:
+        out += [""] + lane_table(team)
     for report in team["reports"]:
         out += ["", clip("%s   %s" % (tag(report), tidy(report["name"])), WIDTH)]
         out += field("why", why_line(report, team["budget"])) + field("state", state_line(report))
@@ -1277,6 +1450,8 @@ def as_markdown(team):
     out += ["- Cost: %s" % cost_total(team),
             "- Largest waste: %s" % waste_line(team), "- Context: %s" % context_line(team)]
     out += ["- %s: %s" % (label[0].upper() + label[1:], text) for label, text in milestone_header(team)]
+    if lanes_line(team):
+        out.append("- Lanes: %s" % lanes_line(team))
     if team["reports"]:
         out += ["", "| Session | Verdict | Tokens | Calls | Ctx | PRs opened | PRs merged | Commits | Milestones |",
                 "|:--|:--|--:|--:|--:|--:|--:|--:|:--|"]
@@ -1286,6 +1461,8 @@ def as_markdown(team):
             tidy(report["name"]).replace("|", "\\|"), report["verdict"].upper(), tokens_cell(report),
             calls_cell(report), "**%s**" % ctx if report["over"] else ctx, opened_cell(report),
             merged_cell(report), commits_cell(report), milestone_brief(report, "`%d`").replace("|", "\\|")))
+    if team["lanes"] and team["lanes"]["lanes"]:
+        out += lanes_markdown(team)
     for report in team["reports"]:
         label, said = said_line(report)
         out += ["", "## %s: %s" % (tag(report), tidy(report["name"])), "",
@@ -1327,9 +1504,13 @@ def as_digest(team):
     if team["others"]:
         spent = ", ".join("%s %s tokens" % (cli, volume(total["tokens"]) + ("+?" if total["unknown"] else ""))
                           for cli, total in team["by_cli"].items())
-    return "team report %s, last %gh: %s, %s; %s%s%s" % (
+    total = team["lanes"]["totals"] if team["lanes"] else None
+    delivered = "; lanes %d: %s, %s opened, %s merged" % (
+        total["lanes"], some(total["commits"], "commit"), total["opened"] if total["prs_known"] else "?",
+        total["merged"] if total["prs_known"] else "?") if total else ""
+    return "team report %s, last %gh: %s, %s; %s%s%s%s" % (
         day(team), team["hours"], some(len(team["reports"]), "session"), spent, tally(team) or "no session", "; context %s" % context_line(team) if over else "",
-        "; quota " + quota if quota else "")
+        delivered, "; quota " + quota if quota else "")
 
 
 # ---------- the Discord message ----------
@@ -1355,6 +1536,8 @@ def summary_embed(team):
     if reports:
         lines.append("context: " + re.sub(r"^(\d+)", r"**\1**", context_line(team)))
     lines += ["%s: %s" % (label, re.sub(r"(NOT SUPPLIED|\d+)", r"**\1**", text)) for label, text in milestone_header(team)]
+    if lanes_line(team):
+        lines.append("lanes: " + re.sub(r"^(\d+)", r"**\1**", lanes_line(team)))
     states = set(window["state"] for window in team["quota"])
     tones = set(tone(report) for report in reports)
     if states & {"critical", "runaway"} or "red" in tones:
@@ -1433,19 +1616,22 @@ def as_embeds(team):
                              -r["cost"]["tokens"], r["name"]))
     embeds = [summary_embed(team)]
     cards = [session_embed(report) for report in busy]
-    for own in range(min(len(cards), EMBEDS_MAX - 1), -1, -1):
+    lane_card = lanes_embed(team)       # always sent, last: its room is kept from the sessions
+    most = EMBEDS_MAX - (1 if lane_card else 0)
+    room = EMBEDS_CHARS - (embed_chars(lane_card) if lane_card else 0)
+    for own in range(min(len(cards), most - 1), -1, -1):
         folded = busy[own:]
         used = sum(embed_chars(embed) for embed in embeds + cards[:own])
-        if used > EMBEDS_CHARS:
+        if used > room:
             continue
         if not folded and not quiet:
             embeds += cards[:own]
             break
-        last = last_embed(folded, quiet, EMBEDS_CHARS - used) if own < EMBEDS_MAX - 1 else None
+        last = last_embed(folded, quiet, room - used) if own < most - 1 else None
         if last:
             embeds += cards[:own] + [last]
             break
-    return {"embeds": embeds, "allowed_mentions": {"parse": []}}
+    return {"embeds": embeds + ([lane_card] if lane_card else []), "allowed_mentions": {"parse": []}}
 
 
 def as_names(team):

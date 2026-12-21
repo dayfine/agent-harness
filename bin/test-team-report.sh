@@ -431,6 +431,8 @@ owner=""; name=""
 for a in "$@"; do
   case $a in owner=*) owner=${a#owner=} ;; name=*) name=${a#name=} ;; esac
 done
+# A lanes query (PRs by head branch) has its own answer, and no number that is no PR.
+case "$*" in *headRefName*) cat "$FAKE/lanes-${owner}_${name}.json"; exit 0 ;; esac
 cat "$FAKE/graphql-${owner}_${name}.json"
 echo "gh: Could not resolve to a PullRequest with the number of 12." >&2
 exit 1
@@ -1190,6 +1192,103 @@ CLIS="codex" cx
 is "BOARD_CLIS without claude: only Codex's sessions" "$(printf '%s\n' "$OUT" | sed -n 1p | sed 's/.*last 24h   //')" "2 session(s)"
 CLIS="claude antigravity" cx
 has "a CLI with no adapter is a note" "$OUT" "no adapter for antigravity"
+
+echo "team-report: lanes (BOARD_PROJECTS)"
+# alpha gets a GitHub remote and two more worktrees: one with a commit in the window that no
+# session works in, one with nothing. Its PRs by head branch: the branches in name order are
+# b0 feature/login, b1 lane/empty, b2 lane/nobody, b3 side. #16 is from a fork's branch of
+# the same name, #3 was merged before the window.
+git -C "$T/alpha" remote add origin https://github.com/example-org/alpha.git
+git -C "$T/alpha" worktree add -q "$T/alpha-nobody" -b lane/nobody origin/main
+GIT_AUTHOR_DATE="$(iso 1200)" GIT_COMMITTER_DATE="$(iso 1200)" $G -C "$T/alpha-nobody" commit -q --allow-empty -m "made up, no session"
+git -C "$T/alpha" worktree add -q "$T/alpha-empty" -b lane/empty origin/main
+cat > "$FAKE/lanes-example-org_alpha.json" <<EOF
+{"data": {"repository": {
+  "b0": {"nodes": [{"number": 9, "createdAt": "$(iso 3500)", "mergedAt": null, "headRepositoryOwner": {"login": "example-org"}},
+                   {"number": 7, "createdAt": "$(iso 108000)", "mergedAt": "$(iso 9000)", "headRepositoryOwner": {"login": "example-org"}}]},
+  "b1": {"nodes": []},
+  "b2": {"nodes": [{"number": 15, "createdAt": "$(iso 2000)", "mergedAt": "$(iso 600)", "headRepositoryOwner": {"login": "example-org"}},
+                   {"number": 16, "createdAt": "$(iso 2000)", "mergedAt": null, "headRepositoryOwner": {"login": "a-fork"}},
+                   {"number": 3, "createdAt": "$(iso 400000)", "mergedAt": "$(iso 300000)", "headRepositoryOwner": {"login": "example-org"}}]},
+  "b3": {"nodes": []}}}}
+EOF
+# lanes [VAR=value ...] command...: run with BOARD_PROJECTS naming alpha
+lanes() { run TEAM_REPORT_NOW="$NOW" GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/notify" BOARD_PROJECTS="$T/alpha" \
+  BOARD_GH_CACHE_SEC=0 "$@"; }
+# lanetable: the lane table of OUT, from its header to the next empty line
+lanetable() { printf '%s\n' "$OUT" | awk '/^LANE / { on = 1 } on && /^$/ { exit } on'; }
+rm -f "$FAKE/gh.calls" "$FAKE/gh.args"
+lanes sh "$R" --config "$T/board.conf"
+is "lanes: exit 0" "$RC" 0
+is "nothing on stderr" "$ERR" ""
+HEAD=$(printf '%s\n' "$OUT" | awk '/^  lanes / { on = 1; line = $0; next } on && /^            / { sub(/^ +/, " "); line = line $0; next } on { print line; exit }')
+is "the header: what the lanes delivered together, each thing once" "$HEAD" \
+  "  lanes     3 lanes with work: 2 commits, PRs 2 opened, 2 merged, 2 of 7 runs passed; lanes without a known session: 1"
+is "the table's header" "$(lanetable | sed -n 1p)" "LANE          BRANCH         COMMITS  OPENED  MERGED     RUNS  SESSIONS"
+is "the main worktree: its commit, PRs by its branch, runs by the ledger's cwd; sessions too many for the column" \
+  "$(lanetable | sed -n 2p)" "alpha         feature/login        1       1       1      2/7  2 sessions:"
+is "are named on the line below" "$(lanetable | sed -n 3p)" "    claude:login form, claude:report writer"
+is "a lane no known session works in: its commit, a PR opened and merged; a fork's PR is not its own" \
+  "$(lanetable | sed -n 4p)" "alpha-nobody  lane/nobody          1       1       1      0/0  -"
+is "a linked worktree with a session" "$(lanetable | sed -n 5p)" "alpha-side    side                 1       0       0      0/0  claude:bench runner"
+is "a lane with nothing in the window is not shown" "$(lanetable | grep -c '^alpha')" 3
+if [ "$(row 'SESSION  ')" -lt "$(row 'LANE  ')" ] && [ "$(row 'LANE  ')" -lt "$(row 'WAITING ON YOU   alpha')" ]; then
+  ok "the lane table comes after the session table, before the blocks"; else bad "lane table order" "$OUT"; fi
+is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
+has "the sessions keep their own rows" "$(printf '%s\n' "$OUT" | grep '^alpha · login form ')" "WAITING ON YOU"
+is "one more gh call: the PRs of every lane's branch" "$(calls)" 2
+has "asked by head branch" "$(cat "$FAKE/gh.args")" "b2: pullRequests(headRefName: \$b2"
+has "with each branch a variable" "$(cat "$FAKE/gh.args")" "-f b2=lane/nobody"
+lanes BOARD_GH_CACHE_SEC=600 sh "$R" --config "$T/board.conf"
+lanes BOARD_GH_CACHE_SEC=600 sh "$R" --config "$T/board.conf"
+is "the lanes' answer is cached like the PRs'" "$(calls)" 2
+lanes sh "$R" --config "$T/board.conf" --no-gh
+is "--no-gh: PRs are ?" "$(lanetable | sed -n 2p)" "alpha         feature/login        1       ?       ?      2/7  2 sessions:"
+has "and a note says why" "$OUT" "note      lane PRs of alpha not checked: --no-gh"
+has "the header too" "$OUT" "  lanes     3 lanes with work: 2 commits, PRs ?, 2 of 7 runs passed;"
+lanes BOARD_PROJECTS="$T/alpha
+$T/beta" sh "$R" --config "$T/board.conf" --no-gh
+has "a listed folder that is no repository is a note" "$OUT" "note      lanes: beta is not a git repository"
+lanes TEAM_REPORT_NOW=$((NOW + 172800)) sh "$R" --config "$T/board.conf" --no-gh
+has "a window with no work" "$OUT" "  lanes     no lane with work in the window"
+hasnt "has no table" "$OUT" "SESSIONS"
+lanes BOARD_SESSIONS_DIR="$T/no-such" BOARD_TRANSCRIPTS_DIR="$T/no-such" sh "$R" --config "$T/board.conf" --no-gh
+is "no session at all: the lanes are still shown" "$(lanetable | sed -n 2p)" "alpha         feature/login        1       ?       ?      2/7  -"
+printf 'wait0001\ta made-up label long enough to push the sessions of its lane below the row\n' > "$T/long-names.tsv"
+lanes REPORT_NAMES_FILE="$T/long-names.tsv" sh "$R" --config "$T/board.conf" --no-gh
+is "sessions that do not fit are counted in the row" "$(lanetable | sed -n 2p)" "alpha         feature/login        1       ?       ?      2/7  2 sessions:"
+is "and named on the line below" "$(lanetable | sed -n 3p)" \
+  "    claude:a made-up label long enough to push the sessions of its lane, claude:report writer"
+is "still within 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
+
+echo "team-report: lanes in the other formats"
+lanes sh "$R" --config "$T/board.conf" --format markdown
+has "markdown: the header line" "$OUT" "- Lanes: 3 lanes with work: 2 commits, PRs 2 opened, 2 merged, 2 of 7 runs passed;"
+has "markdown: the lane table" "$OUT" "| Project | Lane | Branch | Commits | PRs opened | PRs merged | Runs | Sessions |"
+has "markdown: a row" "$OUT" "| alpha | alpha-nobody | \`lane/nobody\` | \`1\` | \`1\` | \`1\` | \`0/0\` | - |"
+is "markdown: still a row per session" "$(printf '%s\n' "$OUT" | grep -c '^| .* | \*\*')" 11
+lanes sh "$R" --config "$T/board.conf" --format digest
+has "digest: the lanes' totals" "$OUT" "150k; lanes 3: 2 commits, 2 opened, 2 merged; quota"
+show lanes sh "$R" --config "$T/board.conf"
+is "Discord: the lanes card is last" "$(emb 'E[-1]["title"]')" "Lanes · 3 with work"
+is "a line per lane" "$(emb 'E[-1]["description"].split("\n")[1]')" \
+  "**alpha-nobody** \`lane/nobody\` · 1 commits · 1 opened · 1 merged · runs 0/0 · no known session"
+is "the sessions keep their cards" "$(emb 'E[1]["title"]')" "alpha · login form"
+is "within 10 embeds and 6,000 characters" "$(emb 'len(E) <= 10 and sum(chars(e) for e in E) <= 6000')" True
+has "the summary has the totals" "$(emb 'E[0]["description"]')" "lanes: **3** lanes with work: 2 commits"
+show lanes BOARD_SESSIONS_DIR="$T/sessions-many" BOARD_TRANSCRIPTS_DIR="$T/tr-many" sh "$R" --config "$T/board.conf"
+is "40 sessions and the lanes: 10 embeds" "$(emb 'len(E)')" 10
+is "within 6,000 characters" "$(emb 'sum(chars(e) for e in E) <= 6000')" True
+is "the lanes card is kept, last" "$(emb 'E[-1]["title"]')" "Lanes · 3 with work"
+is "and the sessions it pushed out are counted" "$(emb 'E[-2]["title"]')" "33 more"
+run TEAM_REPORT_NOW="$NOW" BOARD_CODEX_DIR="$T/codex" BOARD_CLIS="claude codex" BOARD_PROJECTS="$T/alpha" \
+  sh "$R" --config "$T/board.conf" --no-gh
+is "a Codex session is attached to its lane by its folder" "$(lanetable | sed -n 2p)" \
+  "alpha         feature/login        1       ?       ?      2/7  3 sessions:"
+is "and named as cli:name, in the report's order" "$(lanetable | sed -n 3p)" "    codex:Made-up codex title, claude:login form, claude:report writer"
+lanes REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-alpha.sh" sh "$R" milestones --check --config "$T/board.conf"
+has "milestones --check runs as before" "$OUT" "milestones of alpha: sh"
+hasnt "and has nothing of lanes in it" "$OUT" "lane"
 
 echo "team-report: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
