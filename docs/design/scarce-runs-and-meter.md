@@ -1,7 +1,8 @@
 # Design: scarce runs, the meter and lanes
 
 Status: agreed design, 2026-12-20. Build order steps 1 to 5 are on main.
-"Any entry point" was added the same day and is proposed, not yet built.
+"Any entry point" and "The machine's own resources" were added the same day
+and are proposed, not yet built.
 
 ## Summary
 
@@ -24,6 +25,10 @@ agent session stays the orchestrator.
 5. **Any entry point (proposed).** The same gate, report and push for a
    session started from another agent CLI, by binding each of them to a layer
    every CLI shares and keeping CLI-specific code in small adapters.
+6. **The machine as a shared resource (proposed).** Processor, memory and
+   disk are shared by every session on a machine. Heavy jobs start through
+   a launcher that limits and cleans them up, a script watches for overuse
+   and orphans, and a rule says who escalates and who may stop what.
 
 Moving work to other model providers is the last and smallest part. The
 measurements below say that most waste is in how the loop is run, not in
@@ -337,6 +342,84 @@ several, a budget is stated per CLI, as a number or a share of the window.
 - A promise that adapters keep up. The formats are internal and change with
   versions; tier 1 is what must hold.
 
+## The machine's own resources
+
+Proposed. Several sessions share one machine's processor, memory and disk.
+A session that takes more than its share makes every other program
+unreliable, and a timed run on real hardware most of all. The case that
+prompted this part: a load test left twelve busy loops running with no
+parent for an hour and a half, because their cleanup command failed. The
+session that started them had moved on; another session noticed, traced
+them and told the human, who relayed it.
+
+The machine is one more shared scarce resource and gets the same treatment
+as the others: the one who starts a load owns it, enforcement does not rest
+on that owner behaving, and no session polices another by stopping its
+processes.
+
+### Who does what
+
+| Duty | Who | How |
+|---|---|---|
+| Stay within a share | The session that starts the process | A heavy job is started only through `heavy-run.sh` |
+| Detect overuse and orphans | A script, at no token cost | `machine-watch.sh`, shown as a section of the board and run by the scheduler |
+| Escalate | The watcher, or a session that finds itself slowed | A push that names the owner, the evidence and the one-line fix. A session never stops another session's process |
+| Mitigate | The owner, while it is alive | It stops its own job |
+| Unblock when the owner is gone | The watcher for jobs the launcher started; the human for anything else | The launcher's log holds the process group, so the watcher can stop exactly that job |
+| Set shares and priority | The human, once | The machine's config: heavy-job slots, a memory floor, a disk budget per project |
+
+### The launcher
+
+`heavy-run.sh run [--name N] [--timeout S] -- COMMAND` is the only
+supported way for an agent to start a job that is heavy: a load or stress
+test, a long build, a batch over many files, anything meant to use several
+cores or to outlive the command that started it.
+
+- It takes one of a fixed number of slots, and waits or is refused when
+  none is free.
+- It starts the command at low priority in its own process group, with a
+  time limit when one is given.
+- It records the job (id, process group, name, folder, agent, command) in a
+  jobs log, and the end with the exit code.
+- On exit, on a signal and on the time limit it stops the whole group, so
+  nothing outlives the launcher by accident.
+- While a scarce run is open in a ledger the machine's config names, a heavy
+  job waits or runs at the lowest priority: hardware runs outrank
+  background load.
+
+`heavy-run.sh list` shows the open jobs, and `heavy-run.sh reap` stops the
+groups of jobs whose launcher is gone.
+
+### The watcher
+
+`machine-watch.sh` reads the process table, the disk and the jobs log. It
+holds no state of its own beyond a small cache.
+
+- **By owner.** Each process is attributed to an agent session by walking
+  up its parents to a session the adapters know. The board shows processor
+  and memory per session.
+- **Orphans.** A process whose parent is gone, that an agent's shell
+  started (by its command line or by the jobs log), and that has used real
+  processor time for longer than a set time.
+- **Machine.** Load against the number of cores, free memory against the
+  floor, free disk, and each project's disk use against its budget.
+
+`machine-watch.sh --alert` is for the scheduler. It pushes once per
+finding, names the owner when one is known, and includes the command that
+fixes it. For an orphan that the launcher started it runs
+`heavy-run.sh reap` itself and says so; for any other it only pushes.
+
+### What this part does not include
+
+- Hard limits by the operating system (containers, cgroups, per-user
+  quotas). The launcher lowers priority and bounds count and time; it does
+  not cap memory.
+- Stopping a process that the launcher did not start. Attribution by
+  parent is lost once a process is orphaned, and a wrong guess stops
+  someone's work.
+- Scheduling between sessions. Slots bound the number of heavy jobs; which
+  session gets the next one is first come, first served.
+
 ## The human's view and team communication
 
 Several sessions and their subagents work at once, and from outside the human
@@ -384,9 +467,9 @@ Following the three-layer model in `CLAUDE.md`:
 
 | Layer | Holds |
 |---|---|
-| Reusable (this repo) | The gate and ledger script with `verify`, the shim generator, the launcher for unattended runs, the session adapters, the hook that refuses a raw scarce-run command, the meter, the board, the team report and the push script, the brief template and its check, the ready-task script, and the rules that describe them. |
+| Reusable (this repo) | The gate and ledger script with `verify`, the shim generator, the launcher for unattended runs, the session adapters, the heavy-job launcher and the machine watcher, the hook that refuses a raw scarce-run command, the meter, the board, the team report and the push script, the brief template and its check, the ready-task script, and the rules that describe them. |
 | Project | A small config (the ledger path, thresholds, the patterns of the raw command), a result reader that turns the project's own run records into trial lines, its briefs, the registration of the hook, and its binding of each scarce resource to `verify`. |
-| Machine | The list of projects the board covers, the agent CLIs in use and the push webhook. Both live in the user's config folder, outside every repo. |
+| Machine | The list of projects the board covers, the agent CLIs in use, the heavy-job slots and budgets, and the push webhook. Both live in the user's config folder, outside every repo. |
 
 The hook follows a pattern that has already worked for one guard: a wrapper
 is the only supported way to start the action, and the raw command is
@@ -424,6 +507,11 @@ For "Any entry point", in this order:
 12. The launcher for unattended runs, with `codex-dispatch` moved onto it.
 13. The Antigravity adapter, activity only, after a look at its format.
 
+For "The machine's own resources":
+
+14. `heavy-run.sh` and the rule that heavy jobs go through it.
+15. `machine-watch.sh`, its section on the board and its alert.
+
 ## Open
 
 - Every threshold is a starting value: three failures, 80% over ten runs,
@@ -441,6 +529,10 @@ For "Any entry point", in this order:
   output, not whether the work is good. If the rules prove too thin, a small
   model may write a short reading from the report's facts, never from the
   transcripts.
+- The share numbers (slots, memory floor, how long an orphan may run) are
+  guesses until the watcher has run for a while.
+- What counts as heavy is a judgment the rule can only describe. A hook
+  that sees a backgrounded loop could refuse it; not designed.
 - `verify` cannot tell a forged launch id from a real one. Whether any
   project needs the key-holding binding for that reason is not known yet.
 - The ledger is local to one machine. A resource used from two machines
