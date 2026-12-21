@@ -68,6 +68,7 @@ dev/
   lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
   ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md
   lib/ready-tasks.sh           — which tracked tasks can run now on each scarce resource; next --resource R picks one
+  lib/session-notices.sh       — tell running sessions what changed since they started: post a notice; a hook hands it to each session once
   lib/notify.sh                — push to the human (Discord, desktop): needs-you / done / info, deduped, open items kept; also a Claude Code hook
   lib/status-board.sh          — one screen for the human: what needs you, what runs, where each PR stands (program: status_board.py)
   lib/team-report.sh           — the stand-up per agent session: goal, output, cost, verdict (program: team_report.py)

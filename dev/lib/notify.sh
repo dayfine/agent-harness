@@ -61,7 +61,7 @@
 # Settings (.claude/settings.json of a project, or ~/.claude/settings.json for every project
 # with the script's full path in place of $CLAUDE_PROJECT_DIR/dev/lib):
 #   "hooks": {
-#     "Notification": [{ "matcher": "permission_prompt|idle_prompt|elicitation_dialog|agent_needs_input",
+#     "Notification": [{ "matcher": "permission_prompt|elicitation_dialog",
 #       "hooks": [{ "type": "command", "async": true,
 #                   "command": "sh \"$CLAUDE_PROJECT_DIR/dev/lib/notify.sh\" hook" }] }],
 #     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true,
