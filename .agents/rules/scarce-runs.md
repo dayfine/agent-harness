@@ -133,9 +133,35 @@ override. An agent types it only when the human asked for that run.
 
 To set it up, copy `dev/scarce-run.conf.example` to `dev/scarce-run.conf`, list
 the raw commands in `SCARCE_RAW_PATTERNS`, and register `dev/lib/scarce-run-hook.sh`
-as a PreToolUse hook on the Bash tool (its header has the snippet). A project
-script that cannot wrap its command in `run` calls `open`, `trial` and `close`.
+as a PreToolUse hook on the Bash tool (its header has the snippet). Then bind
+the resource itself to the gate (next section). A project
+script that cannot wrap its command in `run` calls `open`, `trial` and `close`,
+and exports the id that `open` prints as `SCARCE_RUN_ID` to the commands it starts.
 To turn G6 on, set `SCARCE_BRIEF_DIR` to the briefs folder (`dev/briefs`), and list in `SCARCE_BRIEF_EXEMPT` the kinds of target that need no brief.
+
+## Any agent CLI: the check is at the resource
+
+The hook stops only the agents of the CLI that runs it. A session started from
+another agent CLI reads these rules but nothing stops it from skipping the
+gate. So the resource checks too: `run` gives the command it starts
+`SCARCE_RUN_ID`, and `scarce-run.sh verify --resource R` exits 0 only when that
+id names an open launch on `R` (or with `SCARCE_RUN_HUMAN=1`). Otherwise it
+prints the refusal and the fix, and exits 3. Bind the resource to it in the
+strongest way that fits, and keep the hook on top for an early refusal:
+
+| binding | how | holds against |
+|---|---|---|
+| the gate holds the key | `SCARCE_KEYS`: the credential or handle the resource needs comes from a command only `run` calls, into the launched command's environment only | any path to the resource |
+| the runner asks | the project's own runner starts with `sh dev/lib/scarce-run.sh verify --resource R` and stops when it fails | a call of the runner |
+| a shim | list the commands in `SCARCE_GUARD_COMMANDS`, run `sh dev/lib/scarce-run.sh shims --dir <dir>`, and put `<dir>` first on `PATH` for every session | a call by name |
+
+The call in a runner is one line and holds no policy: limits, streaks and
+briefs stay in the gate. `verify` trusts the environment, so it stops mistakes
+and skipped rules, not an agent that forges a launch id; only the key does that.
+A key never goes into the ledger, the log or the verdict. Do not print it.
+
+A launch's command runs in a process group of its own. The time limit or a
+signal stops the whole group, so nothing the command started outlives it.
 
 ## What a reviewer can check
 
@@ -145,3 +171,4 @@ To turn G6 on, set `SCARCE_BRIEF_DIR` to the briefs folder (`dev/briefs`), and l
 - **S4.** No `unpark`, no `tier --trust` and no `SCARCE_RUN_HUMAN=1` came from an agent without the human's request.
 - **S5.** The ledger is outside every worktree, and nothing rewrites or deletes its lines.
 - **S6.** No agent polls a running launch or reads a whole log.
+- **S7.** The resource is bound to `verify` (a key, the runner's call or a shim), not only to one CLI's hook, and no agent sets `SCARCE_RUN_ID` by hand.

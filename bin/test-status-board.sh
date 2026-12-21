@@ -28,13 +28,13 @@ is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3'"
 unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR BOARD_SESSIONS_DIR \
   BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB STATUS_BOARD_CONF STATUS_BOARD_NOW \
   BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT STATUS_BOARD_NOTIFY \
-  BOARD_QUOTA_RUNAWAY_X BOARD_QUOTA_ALERT_FAST \
+  BOARD_QUOTA_RUNAWAY_X BOARD_QUOTA_RUNAWAY_HOURS BOARD_QUOTA_ALERT_FAST \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
   SCARCE_RUN_CONF SCARCE_LEDGER GH HANDOFF_TZ NO_COLOR CLAUDE_CONFIG_DIR FAKE_GH_FAIL
 mkdir -p "$T/home" "$T/config" "$T/state/agent-harness/beta" "$T/bin" "$T/fake" "$T/sessions"
 export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
 export NOTIFY_DESKTOP=0
-# The made-up week below runs at 4%/h in its last hour, which is runaway by default (4 times the
+# The made-up week of the runaway tests runs at 4%/h over its last 3 hours, which is runaway by default (4 times the
 # even 0.6%/h); the tests of the other states set the bar out of reach, and the runaway tests
 # set it back.
 export BOARD_QUOTA_RUNAWAY_X=100
@@ -557,12 +557,24 @@ is "two windows, two pushes" "$(sent)" 2
 has "the week first" "$(sed -n 1p "$FAKE/notify.calls")" "--key quota-week-$((NOW + 574560))-fast week FAST"
 has "the 5-hour window has its key" "$(sed -n 2p "$FAKE/notify.calls")" "--key quota-5h-$((NOW + 9000))-critical 5h CRITICAL: 60% used, out in ~1h39m, 50m before reset"
 rm -f "$FAKE/notify.calls"
-# RUNAWAY: the week's last hour ran at 4.0%/h, 6.7 times the even 100% / 168 h = 0.6%/h, and
-# at that pace it is out in ~20h, before the reset.
+# No runaway on one fast hour: 17% three hours ago and one hour ago, 21% now is 4.0%/h over the
+# last hour but 4 / 3 = 1.3%/h over the last three, under 4 times the even 0.6%/h.
+quota_log "10800 - - 17 574560" "3600 - - 17 574560" "0 - - 21 574560"
+quota BOARD_QUOTA_RUNAWAY_X=4
+is "one fast hour after two flat ones is no runaway" "$(sent)" 0
+# Nor when the log does not reach back most of the three hours.
 quota_log "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
 quota BOARD_QUOTA_RUNAWAY_X=4
+is "an hour of log is too short to call a runaway" "$(sent)" 0
+quota BOARD_QUOTA_RUNAWAY_X=4 BOARD_QUOTA_RUNAWAY_HOURS=1
+is "BOARD_QUOTA_RUNAWAY_HOURS=1 judges by the last hour" "$(sent)" 1
+rm -f "$FAKE/notify.calls"
+# RUNAWAY: the week's last three hours ran at (21 - 9) / 3 = 4.0%/h, 6.7 times the even
+# 100% / 168 h = 0.6%/h, and at the last hour's 4.0%/h it is out in ~20h, before the reset.
+quota_log "10800 - - 9 574560" "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
+quota BOARD_QUOTA_RUNAWAY_X=4
 is "runaway: one push, keyed by the window, its reset, the state and the day" "$(cat "$FAKE/notify.calls")" \
-  "send --kind needs-you --project quota --key quota-week-$((NOW + 574560))-runaway-20260112 week RUNAWAY: 21% used, out in ~20h, 6d before reset; last hour 4.0%/h, window 2.5%/h; out 2026-01-13 07:45 UTC, resets 2026-01-19 03:36 UTC"
+  "send --kind needs-you --project quota --key quota-week-$((NOW + 574560))-runaway-20260112 week RUNAWAY: 21% used, out in ~20h, 6d before reset; last hour 4.0%/h, window 2.5%/h, last 3h 4.0%/h; out 2026-01-13 07:45 UTC, resets 2026-01-19 03:36 UTC"
 rm -f "$FAKE/notify.calls"
 quota BOARD_QUOTA_RUNAWAY_X=7
 is "under BOARD_QUOTA_RUNAWAY_X times the even pace it is not" "$(sent)" 0
