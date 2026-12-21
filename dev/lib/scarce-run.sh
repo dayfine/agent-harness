@@ -287,6 +287,11 @@ _ensure_ledger() {
 
 # A short lock around "read the ledger, then append what it implies", so two
 # launches cannot both pass the gate. A lock whose pid is dead is taken over.
+# Only the process that took the lock gives it back: the EXIT trap is also
+# seen by subshells ($(...), pipelines), which share $$ and LOCKED, and a
+# shell that runs the trap when one of them ends would otherwise drop the
+# lock in the middle of the locked part. So the lock holds the real process
+# id, which a child started straight from this shell sees as its $PPID.
 _lock() {
   tries=0
   until mkdir "$SCARCE_LEDGER.lock" 2>/dev/null; do
@@ -299,12 +304,15 @@ _lock() {
     [ "$tries" -le 20 ] || _die "the ledger lock is held (pid ${holder:-unknown}): $SCARCE_LEDGER.lock" 1
     sleep 1
   done
-  echo $$ > "$SCARCE_LEDGER.lock/pid"
+  sh -c 'echo "$PPID" > "$1"' sh "$SCARCE_LEDGER.lock/pid"
   LOCKED=1
 }
 
 _unlock() {
-  [ -z "$LOCKED" ] || rm -rf "$SCARCE_LEDGER.lock"
+  [ -n "$LOCKED" ] || return 0
+  # Not in a command substitution: the child's $PPID must be this process.
+  sh -c '[ "$(cat "$1" 2>/dev/null)" = "$PPID" ]' sh "$SCARCE_LEDGER.lock/pid" || return 0
+  rm -rf "$SCARCE_LEDGER.lock"
   LOCKED=
 }
 

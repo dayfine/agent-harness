@@ -337,6 +337,14 @@ for i in 1 2 3 4 5 6; do
   (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource "dev-$i" -- true > "$D/out.$i" 2>&1) &
 done
 wait
+# Said, not checked: whether this shell runs the EXIT trap when a subshell
+# ends. The lock must hold either way (scarce-run.sh, _unlock).
+cat > "$D/trap-probe.sh" <<'PROBE'
+trap 'echo ran >> "$1"' EXIT
+x=$(true); (exit 0); echo a | cat > /dev/null
+[ ! -s "$1" ] && echo "no" || echo "yes"
+PROBE
+echo "  note: this shell runs the EXIT trap in subshells: $("$SH" "$D/trap-probe.sh" "$D/trap-probe.out")"
 check "six launches at once: one header, 18 whole lines" '[ "$(grep -c "^time$(printf "\t")" "$LEDGER")" -eq 1 ] && [ "$(events open)" -eq 6 ] && [ "$(events trial)" -eq 6 ] && [ "$(events close)" -eq 6 ] && fields_ok'
 # The launch that wins holds the resource until the other one has been
 # answered, so the result does not depend on how fast the machine is.
