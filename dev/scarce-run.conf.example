@@ -63,3 +63,23 @@ SCARCE_RAW_PATTERNS='
 SCARCE_BRIEF_EXEMPT='
 # ^checkpoint-[0-9]+$
 '
+
+# Binding the resource to the gate, so that a session from any agent CLI is
+# checked, not only one whose CLI runs the hook (.agents/rules/scarce-runs.md,
+# "Any agent CLI"). A project's own runner can instead start with
+#   sh dev/lib/scarce-run.sh verify --resource <resource> || exit
+#
+# The gate holds the key: one line per key, RESOURCE VARIABLE COMMAND. For a
+# `run` on RESOURCE, COMMAND prints the key and the launched command gets it in
+# VARIABLE; nothing else does, and it is never written to the ledger, the log
+# or the verdict. Read it from a file or a keychain that agents do not read.
+SCARCE_KEYS='
+# bench-a  BENCH_TOKEN  cat "$HOME/.config/my-project/bench-token"
+'
+
+# Shims: one line per command, NAME RESOURCE. `scarce-run.sh shims --dir DIR`
+# writes DIR/NAME, which runs the real NAME only inside a launch on RESOURCE.
+# Put DIR first on PATH for every session.
+SCARCE_GUARD_COMMANDS='
+# bench-run  bench-a
+'
