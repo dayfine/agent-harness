@@ -133,7 +133,8 @@ override. An agent types it only when the human asked for that run.
 
 To set it up, copy `dev/scarce-run.conf.example` to `dev/scarce-run.conf`, list
 the raw commands in `SCARCE_RAW_PATTERNS`, and register `dev/lib/scarce-run-hook.sh`
-as a PreToolUse hook on the Bash tool (its header has the snippet). Then bind
+as a PreToolUse hook on the Bash tool (its header has the snippet; for
+Antigravity, the same script with `--cli agy` in `.agents/hooks.json`). Then bind
 the resource itself to the gate (next section). A project
 script that cannot wrap its command in `run` calls `open`, `trial` and `close`,
 and exports the id that `open` prints as `SCARCE_RUN_ID` to the commands it starts.

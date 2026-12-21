@@ -37,24 +37,54 @@
 # python3, a config that does not load or input that is not the expected JSON
 # all exit 0, because a broken hook must not block every shell command.
 #
+# Antigravity: `scarce-run-hook.sh --cli agy`, registered in the project's
+# .agents/hooks.json (or ~/.gemini/config/hooks.json for every project):
+#
+#   { "scarce-run-gate": { "PreToolUse": [ { "matcher": "run_command",
+#     "hooks": [ { "type": "command",
+#                  "command": "sh /ABSOLUTE/PATH/dev/lib/scarce-run-hook.sh --cli agy",
+#                  "timeout": 10 } ] } ] } }
+#
+# It reads `toolCall.name` (run_command), `toolCall.args.CommandLine` and
+# `cwd`. Antigravity lets a call through when a hook exits non-zero, so a
+# refusal there is exit 0 with {"decision": "deny", "reason": TEXT} on stdout,
+# and anything else prints {}. Seen with Antigravity 1.6.1, `agy -p` included.
+#
 # It stops the raw command typed out of habit. It is not a sandbox: a script
 # file that calls the raw command is not seen.
 
+HOOK_CLI=claude
 case "${1:-}" in
   -h | --help)
     awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
     exit 0
     ;;
+  --cli)
+    case "${2:-}" in
+      claude | agy) HOOK_CLI=$2 ;;
+      *)
+        echo "scarce-run-hook: --cli takes claude or agy" >&2
+        exit 4
+        ;;
+    esac
+    ;;
 esac
+export HOOK_CLI
 
 # Prints the working directory, then each segment that could be a raw run.
 SEGMENTS_PY='
-import json, re, sys
+import json, os, re, sys
 try:
     d = json.load(sys.stdin)
-    if d.get("tool_name", "Bash") != "Bash":
-        sys.exit(0)
-    cmd = d["tool_input"]["command"]
+    if os.environ.get("HOOK_CLI") == "agy":
+        call = d["toolCall"]
+        if call.get("name", "run_command") != "run_command":
+            sys.exit(0)
+        cmd = call["args"]["CommandLine"]
+    else:
+        if d.get("tool_name", "Bash") != "Bash":
+            sys.exit(0)
+        cmd = d["tool_input"]["command"]
     cwd = d.get("cwd") or "."
     if not isinstance(cmd, str) or not isinstance(cwd, str):
         sys.exit(0)
@@ -151,7 +181,8 @@ EOF
 out=$(_decide 2> /dev/null)
 case "$out" in
   REFUSE*)
-    cat >&2 << EOF
+    reason=$(
+      cat << EOF
 scarce-run-hook: refused, this is a run on the scarce device outside the gate:
   $(printf '%s\n' "$out" | sed -n 2p)
 Start it through the gate, as a background task, and read only the verdict it prints:
@@ -160,7 +191,16 @@ Start it through the gate, as a background task, and read only the verdict it pr
 If the gate refuses, do what it says; do not look for another way to start the run.
 Rules: .agents/rules/scarce-runs.md
 EOF
+    )
+    if [ "$HOOK_CLI" = agy ]; then
+      # A reason that cannot be encoded still refuses.
+      printf '%s' "$reason" | python3 -c 'import json, sys; print(json.dumps({"decision": "deny", "reason": sys.stdin.read()}))' 2> /dev/null ||
+        echo '{"decision": "deny", "reason": "scarce-run-hook: refused, start this run through dev/lib/scarce-run.sh run"}'
+      exit 0
+    fi
+    printf '%s\n' "$reason" >&2
     exit 2
     ;;
 esac
+[ "$HOOK_CLI" != agy ] || echo '{}'
 exit 0
