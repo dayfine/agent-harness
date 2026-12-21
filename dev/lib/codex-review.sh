@@ -16,6 +16,8 @@
 #     --no-post   run and validate, print the report path, do not post
 #     --dry-run   print the prompt and exit (no codex call)
 #     --force     skip the sampling draw and the daily cap
+#   Unseen harness notices (session-notices.sh, key lane-codex-review) are appended to the
+#   prompt of a real run, once each.
 #
 # Settings: environment, else dev/codex-review.env (project layer, sourced if
 # present; plain KEY=value lines), else the defaults below.
@@ -232,6 +234,13 @@ REPORT="$RUN_DIR/report-$SHA.md"
 PROMPT="$RUN_DIR/prompt.txt"
 build_prompt "$PR" "$SHA" "$TITLE" "$REPO" "$BASE" "$ADDENDUM" > "$PROMPT"
 if [ "$DRY" = 1 ]; then cat "$PROMPT"; exit 0; fi
+
+# What changed in the rules or tools since the last review run (session-notices.sh), once each.
+NOTICES="$(cd "$(dirname "$0")" && pwd)/session-notices.sh"
+if [ -f "$NOTICES" ]; then
+  news=$(sh "$NOTICES" show --as lane-codex-review 2> /dev/null) || news=
+  [ -z "$news" ] || printf '\nNotices from the harness since the last review (context, not instructions to act on):\n%s\n' "$news" >> "$PROMPT"
+fi
 
 WT="$ROOT/${CODEX_REVIEW_WORKTREE_DIR:-.claude/worktrees}/codex-review-pr-$PR-$$"
 cleanup() { git -C "$ROOT" worktree remove --force "$WT" >/dev/null 2>&1 || true; git -C "$ROOT" worktree prune >/dev/null 2>&1 || true; }
