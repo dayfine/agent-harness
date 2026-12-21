@@ -63,6 +63,15 @@ is "another event gets nothing" "$(hook s4 "$T/alpha" Stop)" ""
 is "bad input gets nothing" "$(printf 'not json' | sn hook)" ""
 has "outside a repo, the notices for all" "$(hook s5 "$T/plain" | context)" "Disk is over budget"
 
+echo "session-notices: show, for an agent of any CLI"
+OUT=$(cd "$T/alpha-side" && sn show --as lane-one)
+has "show prints the project's notices as plain lines" "$OUT" '- 2027-01-1'
+has "with their text" "$OUT" 'Queue runs go through the "gate" now'
+is "and nothing the second time for the same key" "$(cd "$T/alpha-side" && sn show --as lane-one)" ""
+has "another key gets them" "$(sn show --as lane-two --project alpha)" "Queue runs"
+sn show >/dev/null 2>&1 && RC=0 || RC=$?
+is "show without --as is a usage error" "$RC" 4
+
 echo "session-notices: later notices and age"
 NOW=$((NOW + 600))
 sn post --project alpha "A second change" >/dev/null

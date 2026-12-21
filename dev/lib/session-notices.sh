@@ -15,6 +15,11 @@
 #       current directory); "all" reaches every project. TEXT is cut to NOTICES_MAX_CHARS and
 #       its tabs, newlines and control characters become spaces.
 #   session-notices.sh list [--project NAME]    the notices still in force, oldest first
+#   session-notices.sh show --as KEY [--project NAME]
+#       For an agent of any CLI, and for scripts that start one: print, as plain lines, the
+#       notices in force for the project (default: that of the current directory) that KEY has
+#       not been shown, and mark them shown. KEY is any name the caller keeps using (a lane, a
+#       launcher's run id). Prints nothing when there is none.
 #   session-notices.sh hook
 #       Claude Code hook mode: reads the hook's JSON on stdin. For SessionStart,
 #       UserPromptSubmit and PostToolUse it prints
@@ -48,7 +53,7 @@ MAX_DAYS=${NOTICES_MAX_DAYS:-7}
 MAX_CHARS=${NOTICES_MAX_CHARS:-500}
 MAX_LINES=${NOTICES_MAX_LINES:-10}
 
-_usage() { echo "usage: session-notices.sh post [--project NAME|all] TEXT... | list [--project NAME] | hook" >&2; exit 4; }
+_usage() { echo "usage: session-notices.sh post [--project NAME|all] TEXT... | list [--project NAME] | show --as KEY [--project NAME] | hook" >&2; exit 4; }
 _now() { if [ -n "${NOTICES_NOW:-}" ]; then echo "$NOTICES_NOW"; else date +%s; fi; }
 
 # The folder name of the main clone of the repo that holds DIR ("" outside a repo).
@@ -96,6 +101,38 @@ _list() {
     while IFS='	' read -r at text; do printf '%s\t%s\n' "$at" "$text"; done
 }
 
+# The notices PROJECT's reader KEY has not been given, newest MAX_LINES: EPOCH<TAB>TEXT. Marks
+# them given.
+_unseen() {
+  mark=$DIR/seen/$1
+  after=0
+  [ -f "$mark" ] && after=$(sed -n 1p "$mark" | LC_ALL=C tr -cd '0-9')
+  found=$(_in_force "${after:-0}" "$DIR/$(_safe_name "${2:-all}").tsv" "$DIR/all.tsv" | awk -F '\t' '!seen[$0]++' | tail -n "$MAX_LINES")
+  ( umask 077; mkdir -p "$DIR/seen" ) 2>/dev/null || return 0
+  if [ -z "$found" ]; then printf '%s\n' "${after:-0}" > "$mark"; return 0; fi
+  printf '%s\n' "$found" | tail -1 | cut -f1 > "$mark"
+  printf '%s\n' "$found"
+}
+
+_stamp() { date -r "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$1"; }
+
+_show() {
+  key=""; project=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --as) [ $# -ge 2 ] || _usage; key=$2; shift 2 ;;
+      --project) [ $# -ge 2 ] || _usage; project=$2; shift 2 ;;
+      *) _usage ;;
+    esac
+  done
+  [ -n "$key" ] || _usage
+  ls "$DIR"/*.tsv >/dev/null 2>&1 || exit 0
+  [ -n "$project" ] || project=$(_project_of .)
+  _unseen "$(_safe_name "$key")" "$project" | while IFS='	' read -r at text; do
+    [ -n "$at" ] && printf -- '- %s: %s\n' "$(_stamp "$at")" "$text"
+  done
+}
+
 # One JSON string value from the hook's input (flat keys only; enough for ids, names and paths).
 _field() { printf '%s' "$INPUT" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p' | head -1; }
 
@@ -113,18 +150,10 @@ _hook() {
   cwd=$(_field cwd)
   project=""
   [ -d "$cwd" ] && project=$(_project_of "$cwd")
-  after=0
-  [ -f "$mark" ] && after=$(sed -n 1p "$mark" | LC_ALL=C tr -cd '0-9')
-  found=$(_in_force "${after:-0}" "$DIR/$(_safe_name "${project:-all}").tsv" "$DIR/all.tsv" | awk -F '\t' '!seen[$0]++' | tail -n "$MAX_LINES")
-  ( umask 077; mkdir -p "$DIR/seen" ) 2>/dev/null || exit 0
-  if [ -z "$found" ]; then
-    printf '%s\n' "${after:-0}" > "$mark"
-    exit 0
-  fi
-  printf '%s\n' "$found" | tail -1 | cut -f1 > "$mark"
+  found=$(_unseen "$session" "$project")
+  [ -n "$found" ] || exit 0
   body=$(printf '%s\n' "$found" | while IFS='	' read -r at text; do
-    stamp=$(date -r "$at" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$at" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$at")
-    printf -- '- %s: %s\\n' "$stamp" "$(printf '%s' "$text" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf -- '- %s: %s\\n' "$(_stamp "$at")" "$(printf '%s' "$text" | sed 's/\\/\\\\/g; s/"/\\"/g')"
   done)
   head="Harness notices for ${project:-this machine}: what changed in the rules or tools since this session last checked, posted on this machine by the human or a harness script. They state facts; the rule files they name are the authority. Given once; keep what applies in your own notes.\\n"
   printf '{"hookSpecificOutput": {"hookEventName": "%s", "additionalContext": "%s%s"}}\n' "$event" "$head" "$body"
@@ -135,6 +164,7 @@ cmd=$1; shift
 case $cmd in
   post) _post "$@" ;;
   list) _list "$@" ;;
+  show) _show "$@" ;;
   hook) _hook ;;
   *) _usage ;;
 esac
