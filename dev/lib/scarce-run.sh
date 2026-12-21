@@ -294,12 +294,11 @@ _ensure_ledger() {
 # id, which a child started straight from this shell sees as its $PPID.
 # SCARCE_LOCK_TRACE=FILE appends one line per lock step, for a test to print.
 _ltrace() {
-  [ -z "${SCARCE_LOCK_TRACE:-}" ] || echo "$(date -u +%H:%M:%S.%N) $$ $* ino=$(ls -di "$SCARCE_LEDGER.lock" 2>/dev/null | awk '{print $1}')" >> "$SCARCE_LOCK_TRACE"
+  [ -z "${SCARCE_LOCK_TRACE:-}" ] || echo "$(date -u +%H:%M:%S) $$ $*" >> "$SCARCE_LOCK_TRACE"
 }
 
 _lock() {
   tries=0
-  _ltrace "try"
   until mkdir "$SCARCE_LEDGER.lock" 2>/dev/null; do
     holder=$(cat "$SCARCE_LEDGER.lock/pid" 2>/dev/null || echo "")
     _ltrace "wait holder='$holder'"
@@ -312,7 +311,6 @@ _lock() {
     [ "$tries" -le 20 ] || _die "the ledger lock is held (pid ${holder:-unknown}): $SCARCE_LEDGER.lock" 1
     sleep 1
   done
-  _ltrace "mkdir ok"
   sh -c 'echo "$PPID" > "$1"' sh "$SCARCE_LEDGER.lock/pid"
   LOCKED=1
   _ltrace "locked pid=$(cat "$SCARCE_LEDGER.lock/pid" 2>/dev/null)"
@@ -325,7 +323,6 @@ _unlock() {
   _ltrace "unlock"
   rm -rf "$SCARCE_LEDGER.lock"
   LOCKED=
-  _ltrace "unlocked"
 }
 
 # One event: a whole line in one printf with >>, so two writers cannot mix.
@@ -708,6 +705,30 @@ _open() { # appends one open line per target; sets ID KIND TARGETS
   done
 }
 
+# The launch, not closed, that opened before this one on the same resource
+# or one of the same targets: its id, or nothing. The ledger is append-only,
+# so of two launches that both passed the gate, the one whose open line comes
+# second always sees the other one here.
+FIRST_AWK='
+BEGIN { FS = "\t"; ID = ENVIRON["L_ID"] }
+$2 == "open" {
+  if (!($3 in at)) { at[$3] = NR; res[$3] = $4; order[++n] = $3 }
+  tg[$3] = tg[$3] " " $5 " "
+}
+$2 == "close" { closed[$3] = 1 }
+END {
+  if (!(ID in at)) exit
+  m = split(tg[ID], mine, " ")
+  for (i = 1; i <= n; i++) {
+    id = order[i]
+    if (id == ID || (id in closed) || at[id] > at[ID]) continue
+    hit = (res[id] == res[ID])
+    for (j = 1; j <= m; j++) if (index(tg[id], " " mine[j] " ")) hit = 1
+    if (hit) { print id; exit }
+  }
+}
+'
+
 _gate_and_open() {
   _ensure_ledger
   _lock
@@ -716,6 +737,15 @@ _gate_and_open() {
     exit "$REFUSED_RC"
   fi
   _open
+  # The lock should make this impossible; it has been seen lost on Linux,
+  # cause unknown. The ledger settles it: the later open line gives way.
+  first=$(L_ID=$ID awk "$FIRST_AWK" "$SCARCE_LEDGER")
+  if [ -n "$first" ]; then
+    _append close "$ID" "" "" "" "" "" "" "" "" "" "" "" "refused: launch $first opened first"
+    _unlock
+    echo "refused (G5): launch $first opened on this resource or target first, at the same moment. Fix: wait for it, or if it is dead: $SELF close $first" >&2
+    exit "$REFUSED_RC"
+  fi
   _unlock
 }
 
