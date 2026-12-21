@@ -190,6 +190,12 @@
 #                       ids of the items counted, comma-separated, as many as COUNT. A command
 #                       that fails or is slow gives "milestones: unavailable (<reason>)" once
 #                       in the header, never a failed report.
+#   A project with no REPORT_MILESTONES line supplies its command itself, in its checked-in
+#   contract file dev/harness-contract.conf (template: dev/harness-contract.conf.example): a
+#   line MILESTONES_CMD=COMMAND, and one LANE=name | where | goal | label | resource line per
+#   lane of work. The file is read as text; only the command is run, as above. "milestones
+#   --check" also checks the file: every line parses, lane names differ, and it warns about a
+#   lane whose label the counter did not print in the last 7 days.
 #   The rule a counter follows: its counts come from records a program wrote (a results
 #   table, a ledger, git, the tracker), never from what an agent said it did, and each label
 #   names a thing a person could verify. "milestones --check" tests what it can of that: the

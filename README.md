@@ -64,6 +64,7 @@ dev/
   lib/worktree-gc.sh           — removes finished worktrees (PR merged, clean and pushed, or scratch unchanged 3 days; leftovers archived), expires archive branches; dry run unless --apply; check-add for the hook
   lib/worktree-add-hook.sh     — PreToolUse hook: refuses `git worktree add` while a MACHINE_DISK_BUDGETS folder is over budget
   scarce-run.conf.example      — example config for the two scripts above
+  harness-contract.conf.example — a project's own contract: its milestone command and its lanes (team-report.sh reads dev/harness-contract.conf)
   lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
   ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md
   lib/ready-tasks.sh           — which tracked tasks can run now on each scarce resource; next --resource R picks one

@@ -52,6 +52,25 @@ the channel its reader will open.
    loops, daemons, locks, worktrees. A session whose goal is done, or whose
    context is past its budget, writes the handoff note and ends.
 
+## What a project owes
+
+Sessions end; the project stays. So what the report needs from a lane of work
+is written once, in the project, in a checked-in contract file
+`dev/harness-contract.conf` (template: `dev/harness-contract.conf.example`):
+
+- **A milestone command.** `MILESTONES_CMD=...` counts what the project calls
+  progress, from records a program wrote (a results table, a ledger, git, the
+  tracker), never from what an agent said it did. Without one the report says
+  `milestones: NOT SUPPLIED` for the project.
+- **Its lanes.** One `LANE=name | where | goal | milestone label | scarce resource`
+  line per lane of work: the lane's name, the branches or worktrees it works
+  in, its goal in one line, the label its progress is counted under, and the
+  scarce resource its runs use, if any.
+
+`sh dev/lib/team-report.sh milestones --check` checks both. Whoever starts a
+new lane adds its line in the pull request that starts it; a session working
+in a lane with no line says so in its last message.
+
 ## Asynchronous first
 
 - **Do not ask for status.** The board and the team report hold it. A session
