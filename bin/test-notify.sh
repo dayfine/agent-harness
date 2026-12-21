@@ -125,6 +125,17 @@ if command -v jq >/dev/null 2>&1; then
 else
   echo "  SKIP: jq not installed, jq body not tested"
 fi
+echo "notify: links are written <URL>, so Discord shows no preview card"
+LINKS='see https://example.org/a/1, [#2](https://example.org/pull/2) and <https://example.org/kept>. (https://example.org/p)'
+WANT_LINKS='see <https://example.org/a/1>, [#2](<https://example.org/pull/2>) and <https://example.org/kept>. (<https://example.org/p>)'
+run NOTIFY_NOW=$BASE NOTIFY_DISCORD_WEBHOOK_URL="$URL" sh "$N" send --kind info --project alpha --key lk1 "$LINKS"
+if content_is "[info] alpha: $WANT_LINKS"; then ok "bare, masked, already quoted and bracketed links"; else bad "links" "$(cat "$FAKE/curl.body")"; fi
+if command -v jq >/dev/null 2>&1; then
+  run NOTIFY_NOW=$BASE NOTIFY_PYTHON=no-such-python NOTIFY_DISCORD_WEBHOOK_URL="$URL" sh "$N" send --kind info --project alpha --key lk2 "$LINKS"
+  if content_is "[info] alpha: $WANT_LINKS"; then ok "the same from jq"; else bad "links by jq" "$(cat "$FAKE/curl.body")"; fi
+fi
+run NOTIFY_NOW=$BASE NOTIFY_DISCORD_LINK_PREVIEWS=1 NOTIFY_DISCORD_WEBHOOK_URL="$URL" sh "$N" send --kind info --project alpha --key lk3 "$LINKS"
+if content_is "[info] alpha: $LINKS"; then ok "NOTIFY_DISCORD_LINK_PREVIEWS=1 leaves links as written"; else bad "previews on" "$(cat "$FAKE/curl.body")"; fi
 long=$(awk 'BEGIN { while (i++ < 3000) printf "x" }')
 run NOTIFY_NOW=$BASE NOTIFY_DISCORD_WEBHOOK_URL="$URL" sh "$N" send --kind info --key long "$long"
 is "content is cut to 1,900 characters" "$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["content"]))' "$FAKE/curl.body")" 1900
@@ -263,7 +274,7 @@ for s in s-link s-odd; do
   printf '{"session_id": "%s", "cwd": "%s", "hook_event_name": "Notification", "message": "Waiting for you", "notification_type": "idle_prompt"}\n' "$s" "$hook_cwd" > "$T/link.json"
   run NOTIFY_NOW=$BASE NOTIFY_DISCORD_WEBHOOK_URL="$URL" NOTIFY_SESSIONS_DIR="$T/reg" sh "$N" hook < "$T/link.json"
   if [ "$s" = s-link ]; then
-    if content_is "[needs you] alpha: Waiting for you · https://claude.ai/code/session_MadeUp0002"; then ok "the push ends with the session's Remote Control page"; else bad "hook link" "$(cat "$FAKE/curl.body")"; fi
+    if content_is "[needs you] alpha: Waiting for you · <https://claude.ai/code/session_MadeUp0002>"; then ok "the push ends with the session's Remote Control page"; else bad "hook link" "$(cat "$FAKE/curl.body")"; fi
     has "and so does the open item" "$(awk -F '\t' '$2 == "open" && $3 == "session:s-link"' "$ATTN")" "Waiting for you · https://claude.ai/code/session_MadeUp0002"
   else
     if content_is "[needs you] alpha: Waiting for you"; then ok "an id that is not one: nothing is appended"; else bad "hook bad id" "$(cat "$FAKE/curl.body")"; fi
