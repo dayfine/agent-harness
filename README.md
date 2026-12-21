@@ -56,6 +56,8 @@ dev/
   lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused (config: dev/scarce-run.conf)
   lib/scarce-run-hook.sh       — PreToolUse hook: refuses the raw scarce-run command outside scarce-run.sh
   lib/heavy-run.sh             — heavy-job launcher: slots, low priority, own process group, stops the group at the end; list, reap
+  lib/worktree-gc.sh           — removes finished worktrees (PR merged, or clean and pushed; leftovers archived), expires archive branches; dry run unless --apply; check-add for the hook
+  lib/worktree-add-hook.sh     — PreToolUse hook: refuses `git worktree add` while a MACHINE_DISK_BUDGETS folder is over budget
   scarce-run.conf.example      — example config for the two scripts above
   lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
   ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md

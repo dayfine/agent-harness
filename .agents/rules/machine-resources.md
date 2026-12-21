@@ -43,5 +43,36 @@ that nothing is left: `sh dev/lib/heavy-run.sh list`.
 ## Disk
 
 Keep scratch output in the session's scratch folder and remove what a task
-no longer needs. Remove a worktree when its branch is merged and clean.
-Project budgets, where a project sets them, are in its own rules.
+no longer needs. Project budgets, where a project sets them, are in its own
+rules; the machine's budgets per folder are `MACHINE_DISK_BUDGETS` in the
+machine's config file.
+
+## Worktrees
+
+A finished worktree costs disk until someone removes it, and a rule alone
+did not get them removed. So three things do it:
+
+- **The owner removes it at merge.** The session that opened the pull
+  request removes its worktree (`git worktree remove PATH`) as soon as the
+  pull request is merged, after keeping any leftovers on a branch. A session
+  reuses a worktree it has (a new branch from `origin/main`) instead of
+  adding one per pull request.
+- **A nightly cleanup catches the rest.** A scheduler runs
+  `sh dev/lib/worktree-gc.sh --apply` over the machine's worktree folders
+  (`WORKTREE_GC_ROOTS`). It removes a worktree whose pull request is merged
+  (none open on the branch) after 2 idle hours, dirty or not, keeping
+  uncommitted files and later commits on a local branch `archive/wt-<folder>`
+  first; and a clean worktree whose HEAD is on a remote branch after 24 idle
+  hours. It never touches a worktree in the keep file
+  (`WORKTREE_GC_KEEP`), a locked one, one a running process names, or a
+  primary checkout. Archive branches are deleted after 30 days: recover from
+  one before then. Without `--apply` it only says what it would do.
+- **A hook refuses a new worktree over budget.** `worktree-add-hook.sh`, a
+  PreToolUse hook on the Bash tool registered in the machine's settings,
+  refuses `git worktree add` while a folder of `MACHINE_DISK_BUDGETS` is
+  over its budget. The refusal lists that folder's worktrees whose pull
+  request is merged. Remove your own first, or reuse one; do not go around
+  the hook. Only the human adds one anyway (`WORKTREE_GC_HUMAN=1`).
+
+To keep a worktree past its merge, put its path in the keep file or
+`git worktree lock` it, and say why.
