@@ -62,6 +62,7 @@ dev/
   lib/machine-watch.sh         — processor and memory per agent session, orphans, disk and load limits; --alert pushes (program: machine_watch.py)
   lib/lane-run.sh              — launcher for unattended runs of another agent CLI: one slot per plan, runs log, notify at the end or when quiet; list, reap
   scarce-run.conf.example      — example config for the two scripts above
+  harness-contract.conf.example — a project's own contract: its milestone command and its lanes (team-report.sh reads dev/harness-contract.conf)
   lib/brief-check.sh           — checks ramp-up briefs, says which checked brief covers a target, starts a new one (folder: SCARCE_BRIEF_DIR)
   ramp-up-brief-template.md    — the brief's seven parts; brief-check.sh new copies it to dev/briefs/<class>.md
   lib/ready-tasks.sh           — which tracked tasks can run now on each scarce resource; next --resource R picks one

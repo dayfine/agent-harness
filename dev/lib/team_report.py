@@ -562,6 +562,42 @@ def lane_pr_reader(skipped, cache_sec):
 
 # ---------- milestones: what each project counts as progress ----------
 # REPORT_MILESTONES: lines "PROJECT-FOLDER-NAME<TAB>COMMAND" (the header of team-report.sh).
+# A project with no line there supplies its command in its own contract file.
+
+CONTRACT_FILE = os.path.join("dev", "harness-contract.conf")
+LANE_FIELDS = ("name", "where", "goal", "milestone label", "scarce resource")
+
+
+def contract_of(folder):
+    """A project's contract file, read as text and never run: (its MILESTONES_CMD or None, its
+    LANE lines as dicts, [(line number, what is wrong)]). (None, [], []) when it has none."""
+    try:
+        with open(os.path.join(folder, CONTRACT_FILE), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None, [], []
+    command, lanes, wrong = None, [], []
+    for number, line in enumerate(text.splitlines(), 1):
+        key, eq, value = line.strip().partition("=")
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        if key.strip() == "MILESTONES_CMD" and eq and value.strip():
+            if command:
+                wrong.append((number, "a second MILESTONES_CMD"))
+            command = command or value.strip()
+        elif key.strip() == "LANE" and eq:
+            fields = [field.strip() for field in value.split("|")]
+            missing = [name for name, field in zip(LANE_FIELDS[:4], fields + [""] * 4) if not field]
+            if len(fields) != len(LANE_FIELDS):
+                wrong.append((number, "a LANE has %d fields: %s" % (len(LANE_FIELDS), " | ".join(LANE_FIELDS))))
+            elif missing:
+                wrong.append((number, "LANE with no %s" % missing[0]))
+            else:
+                lanes.append(dict(zip(LANE_FIELDS, fields)))
+        else:
+            wrong.append((number, "not MILESTONES_CMD=... or LANE=...: %s" % cut(line.strip(), 40)))
+    return command, lanes, wrong
+
 
 def milestone_commands():
     commands = {}
@@ -569,7 +605,32 @@ def milestone_commands():
         name, tab, command = line.partition("\t")
         if tab and name.strip() and command.strip() and not name.strip().startswith("#"):
             commands[name.strip()] = command.strip()
+    for name, folder in configured_projects().items():
+        if name not in commands:
+            command = contract_of(folder)[0]
+            if command:
+                commands[name] = command
     return commands
+
+
+def check_contract(name, folder, labels, out):
+    """The contract file's own lines: every one parses, lane names differ, and each lane's label
+    is one the counter printed over the last week (a warning when it is not: it may be early)."""
+    command, lanes, wrong = contract_of(folder)
+    if command is None and not lanes and not wrong:
+        return True
+    out.append("contract of %s: %s" % (name, CONTRACT_FILE))
+    names = [lane["name"] for lane in lanes]
+    twice = sorted(set(n for n in names if names.count(n) > 1))
+    results = [("parses", not wrong, "%s" % some(len(lanes), "lane") if not wrong
+                else "line %d: %s" % wrong[0]),
+               ("lane names", not twice, "all differ" if not twice else "%s is there twice" % twice[0])]
+    out += ["  %s  %s %s" % ("PASS" if ok else "FAIL", cell(rule, 13), why) for rule, ok, why in results]
+    for lane in lanes:
+        seen = lane["milestone label"] in labels
+        out.append("  %s  %s %s: %s%s" % ("lane" if seen else "WARN", cell(lane["name"], 13), lane["goal"], lane["milestone label"],
+                                         "" if seen else " (the counter printed no such label in the last %d days)" % CHECK_DAYS))
+    return all(ok for _, ok, _ in results)
 
 
 def configured_projects():
@@ -783,9 +844,9 @@ def milestones_main(argv):
     opts = parser.parse_args(argv)
     commands = milestone_commands()
     if opts.project and opts.project not in commands:
-        usage_error("no REPORT_MILESTONES line for %s" % opts.project)
+        usage_error("no REPORT_MILESTONES line for %s, and no MILESTONES_CMD in its %s" % (opts.project, CONTRACT_FILE))
     if not commands:
-        usage_error("REPORT_MILESTONES names no project")
+        usage_error("REPORT_MILESTONES names no project, and no project has a MILESTONES_CMD in its %s" % CONTRACT_FILE)
     out, passed = [], True
     for name in [opts.project] if opts.project else sorted(commands):
         folder = configured_projects().get(name)
@@ -794,6 +855,9 @@ def milestones_main(argv):
             passed = False
             continue
         passed = check_milestones(name, commands[name], folder, clock(), out) and passed
+        week, _ = run_counter(commands[name], folder, clock() - CHECK_DAYS * 86400, clock())
+        labels = set(row["label"] for row in parse_counter(week or "")[0])
+        passed = check_contract(name, folder, labels, out) and passed
     print("\n".join(out))
     return 0 if passed else 1
 

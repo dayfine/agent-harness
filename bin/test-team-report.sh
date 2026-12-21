@@ -1114,6 +1114,31 @@ ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" milestones --ch
 is "a project with no counter: usage error" "$RC" 4
 ms sh "$R" milestones --config "$T/board.conf"
 is "milestones without --check: usage error" "$RC" 4
+echo "team-report: the project's own contract file"
+mkdir -p "$T/beta/dev"
+printf '%s\n' '# what beta owes' "MILESTONES_CMD=sh $T/bin/count-good.sh" \
+  'LANE=catching | catch/* | Catch the made-up five | caught | bench-a' \
+  'LANE=gyms | gym/* | Win the badges | medals |' > "$T/beta/dev/harness-contract.conf"
+ms sh "$R" --config "$T/board.conf" --no-gh
+B=$(block "msaa0001")
+has "with no REPORT_MILESTONES line, the contract's command counts" "$B" "milestones: 0 caught · 2 badges (b1, b2)"
+ms sh "$R" milestones --check --config "$T/board.conf"
+is "a contract that parses: exit 0" "$RC" 0
+has "the counter is checked as before" "$OUT" "  PASS  additive"
+has "the contract's lines parse" "$OUT" "  PASS  parses        2 lanes"
+has "a lane whose label the counter printed" "$OUT" "  lane  catching      Catch the made-up five: caught"
+has "a lane whose label it never printed is a warning, not a failure" "$OUT" "  WARN  gyms          Win the badges: medals (the counter printed no such label"
+ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-total.sh" sh "$R" milestones --check --config "$T/board.conf"
+has "a REPORT_MILESTONES line wins over the contract's command" "$OUT" "milestones of beta: sh $T/bin/count-total.sh"
+printf '%s\n' "MILESTONES_CMD=sh $T/bin/count-good.sh" 'LANE=catching | catch/* | | caught | bench-a' \
+  'LANE=catching | x | y | z | ' 'NOISE' > "$T/beta/dev/harness-contract.conf"
+ms sh "$R" milestones --check --config "$T/board.conf"
+is "a contract with a bad line: exit 1" "$RC" 1
+has "the first bad line is named" "$OUT" "  FAIL  parses        line 2: LANE with no goal"
+printf '%s\n' "MILESTONES_CMD=sh $T/bin/count-good.sh" 'LANE=a | x | y | caught | ' 'LANE=a | x | y | caught | ' > "$T/beta/dev/harness-contract.conf"
+ms sh "$R" milestones --check --config "$T/board.conf"
+has "two lanes of one name" "$OUT" "  FAIL  lane names    a is there twice"
+rm -f "$T/beta/dev/harness-contract.conf"
 
 echo "team-report: another CLI (BOARD_CLIS=\"claude codex\")"
 # Three made-up Codex sessions: one in alpha whose turn ended asking the human, one in beta (no

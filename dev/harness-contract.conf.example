@@ -1,0 +1,18 @@
+# harness: template
+# harness-contract.conf.example -- what a project owes the harness, in one checked-in file.
+# Copy it to dev/harness-contract.conf in the project and edit. dev/lib/team-report.sh reads
+# it as text (it is never sourced or run as a script); `team-report.sh milestones --check`
+# checks it. The rule is in .agents/rules/team-communication.md ("What a project owes").
+#
+# One line: the command that counts the project's milestones. It runs with sh -c in the
+# project's main worktree, with REPORT_SINCE_EPOCH, REPORT_UNTIL_EPOCH and REPORT_PROJECT_DIR
+# set, and prints KEY<TAB>LABEL<TAB>COUNT[<TAB>DETAIL] lines (the rules of a counter are in
+# the header of dev/lib/team-report.sh). It counts records a program wrote, never what an
+# agent said it did. A REPORT_MILESTONES line in the machine's board config wins over it.
+MILESTONES_CMD=python3 dev/harness/milestones.py
+
+# One LANE line per lane of work, five fields split by "|":
+#   name | where (a branch or worktree pattern) | goal, in one line | milestone label | scarce resource
+# The label is one the counter prints; the resource is the gate's name for what the lane's
+# scarce runs use, and may be empty.
+LANE=example-lane | example/* | What this lane is for, in one line | things finished | bench-a
