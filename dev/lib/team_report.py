@@ -797,6 +797,60 @@ def session_report(session_id, transcript, subagents, entry, ended, start, now, 
                                and (late.last_human is None or recap_time > late.last_human))}
 
 
+def other_report(row, ended, start, now, rule):
+    """One session of another CLI (an adapter's row, agent_sessions.record_row) in the shape of
+    session_report(). What the CLI does not record is None, and the formats print it as "?"."""
+    did, tokens = Activity(rule["tools"], rule["commands"]), row["tokens"]
+    did.turns, did.humans, did.peak = int(row["turns"] or 0), int(row["humans"] or 0), row["context"] or 0
+    cost = dict.fromkeys(("calls", "tokens", "sub_calls", "sub_tokens", "wake_calls", "idle_wakes", "idle_calls",
+                          "idle_tokens", "looks"), 0)
+    cost["calls"], cost["tokens"] = (tokens or {}).get("calls") or 0, (tokens or {}).get("total") or 0
+    top = toplevel(row["cwd"]) if row["cwd"] else None
+    branch = row["branch"] if row["branch"] != "-" else (git(top, "symbolic-ref", "--short", "-q", "HEAD") if top else None)
+    last = row["last_message"]
+    return {"id": row["id"], "cli": row["cli"], "row": row, "did": did, "ended": ended, "cost": cost,
+            "tokens_known": bool(tokens) and tokens.get("total") is not None,
+            "calls_known": bool(tokens) and tokens.get("calls") is not None,
+            "cut": bool(tokens and tokens.get("cut")),
+            "name": row["title"], "silent": row["age"],
+            "places": [(row["project"], row["branch"])] if row["cwd"] else [],
+            "worktrees": set([top, os.path.realpath(top)]) if top else set(),
+            "branches": set([branch]) if branch else set(), "focus": "", "milestones": [], "ms_state": "none",
+            "commits": commits_since(top, branch, start) if top else None,
+            "runs": runs_of(row["id"], [top] if top else [], start), "live_subs": 0,
+            "context": row["context"], "over": bool(row["context"] and row["context"] > row["budget"]),
+            "prs": [], "goal": (cut(row["goal"], GOAL_CHARS), "the human's Goal: line") if row["goal"] else None,
+            "last": last, "last_age": row["last_message_age"], "needs": needs_you(last) if last else "",
+            "turn_open": row["status"] == "busy", "recap": "", "recap_asks": False}
+
+
+def judge_other(report, rule, start):
+    """The verdict of another CLI's session, by the rules of judge(). One that needs a count the
+    CLI does not record is not given: no output needs tokens and the human's messages, spinning
+    by calls needs the calls that write, and idle-burn the scheduled wakes."""
+    row, cost = report["row"], report["cost"]
+    report["shown"] = to_show(report, start)
+    shown = [some(n, what, many) for n, what, many, _ in report["shown"]]
+    if row["status"] == "busy" and report["silent"] is not None and report["silent"] > rule["stale"]:
+        return "stale", "busy, but nothing written for %s" % age(report["silent"])
+    if report["tokens_known"] and cost["tokens"] > rule["no_output"] and not report["commits"] \
+            and not any(m["count"] for m in report["milestones"]) and row["humans"] == 0:
+        return "no output", "%s tokens in the window and no commit or milestone, and no message from you" % (
+            volume(cost["tokens"]))
+    if report["runs"]["held"]:
+        return "spinning", "; ".join("target %s is %s" % item for item in sorted(report["runs"]["held"].items()))
+    if row["status"] == "idle" and report["needs"]:
+        asked = report["last_age"]
+        return "waiting on you", "%s; its last message asks" % ("for %s" % age(asked) if asked is not None else "idle")
+    if shown:
+        return "on track", ", ".join(shown)
+    if report["calls_known"] and cost["calls"]:
+        return "active", "%s, nothing to show yet" % some(cost["calls"], "call")
+    if not report["tokens_known"] and row["age"] is not None and row["age"] <= rule["hours"] * 3600:
+        return "active", "written %s ago, nothing to show yet; %s recorded no tokens for it" % (age(row["age"]), row["cli"])
+    return "quiet", "nothing in the window"
+
+
 def to_show(report, start):
     """What a session has to show for the window, as (count, one, many, brief) with the zero
     counts left out. brief is the word of the table and the Discord message."""
@@ -823,6 +877,8 @@ def delivered(report, start):
 
 def judge(report, rule, start):
     """(verdict, reason) by the first rule that matches."""
+    if report.get("cli"):
+        return judge_other(report, rule, start)
     row, did, cost, runs = report["row"], report["did"], report["cost"], report["runs"]
     report["shown"] = to_show(report, start)
     shown = [some(n, what, many) for n, what, many, _ in report["shown"]]
@@ -855,10 +911,12 @@ def judge(report, rule, start):
 def gather(opts, now):
     """Everything the report says, read once."""
     start, rule, notes = now - opts.hours * 3600, rules(), []
-    quota = [window for window in quota_windows(now) if window["state"] != "unknown"]
+    rule["hours"] = opts.hours
+    quota = [window for window in plan_windows(now, notes) if window["state"] != "unknown"]
     transcripts, sessions_dir = session_dirs()
-    mains, subs, found = session_files(transcripts)
-    registry = resolve_registry(live_registry(sessions_dir), mains, transcripts, now, registry_named(sessions_dir))
+    mains, subs, found = session_files(transcripts) if reads_claude() else ({}, {}, True)
+    registry = resolve_registry(live_registry(sessions_dir), mains, transcripts, now, registry_named(sessions_dir)) \
+        if reads_claude() else {}
     chosen = dict.fromkeys(registry or {}, False)       # session id -> it has ended
     if registry is None and not found:
         notes.append("no transcripts folder and no session registry: there is nothing to report on")
@@ -878,7 +936,11 @@ def gather(opts, now):
                                           (registry or {}).get(session), ended, start, now, rule))
         except Exception as error:  # the formats are not documented: one surprise must not take the report down
             notes.append("session %s could not be read: %s" % (session[:8], type(error).__name__))
-    label_rows([report["row"] for report in reports], mains)
+    for row in adapter_rows(now, opts.hours * 3600, notes):
+        live = row["age"] is not None and row["age"] <= rule["live"]
+        if live or opts.all:
+            reports.append(other_report(row, not live, start, now, rule))
+    cli_labels(label_rows([report["row"] for report in reports], mains))
     for report in reports:
         report["name"] = report["row"]["label"]
     unread = sum(report["did"].unread for report in reports)
@@ -911,10 +973,18 @@ def gather(opts, now):
     reports.sort(key=lambda r: (RANK[r["verdict"]], VERDICTS.index(r["verdict"]) if RANK[r["verdict"]] == 1 else 0,
                                 -r["cost"]["tokens"], r["name"]))
     waste = max(reports, key=lambda r: r["cost"]["idle_tokens"]) if reports else None
-    return {"now": now, "hours": opts.hours, "start": start, "budget": rule["budget"], "reports": reports, "notes": notes,
+    claude = [r for r in reports if not r.get("cli")]
+    team = {"now": now, "hours": opts.hours, "start": start, "budget": rule["budget"], "reports": reports, "notes": notes,
             "quota": quota, "milestones": milestones,
             "waste": waste if waste and waste["cost"]["idle_tokens"] else None,
-            "calls": sum(r["cost"]["calls"] for r in reports), "tokens": sum(r["cost"]["tokens"] for r in reports)}
+            "calls": sum(r["cost"]["calls"] for r in claude), "tokens": sum(r["cost"]["tokens"] for r in claude),
+            "others": other_clis(), "by_cli": collections.OrderedDict()}
+    for cli in (["claude"] if reads_claude() else []) + team["others"]:
+        mine = [r for r in reports if r.get("cli", "claude") == cli]
+        known = [r for r in mine if not r.get("cli") or r["tokens_known"]]
+        team["by_cli"][cli] = {"sessions": len(mine), "unknown": len(mine) - len(known),
+                               "calls": sum(r["cost"]["calls"] for r in known), "tokens": sum(r["cost"]["tokens"] for r in known)}
+    return team
 
 
 # ---------- what a session's block says ----------
@@ -930,7 +1000,39 @@ def tally(team):
 
 def context_line(team):
     over = sum(1 for report in team["reports"] if report["over"])
+    if team["others"]:
+        budgets = ", ".join("%s %dk" % (cli, (team["budget"] if cli == "claude" else context_budget(cli)) // 1000)
+                            for cli in team["by_cli"])
+        return "%d of %d sessions over their budget (%s)" % (over, len(team["reports"]), budgets)
     return "%d of %d sessions over %dk" % (over, len(team["reports"]), team["budget"] // 1000)
+
+
+VOLUME_NOTE = "input side + output; a cache read counts in full"
+
+
+def cost_total(team, bold=False):
+    """The window's calls and tokens: one total, or with other CLIs one per CLI, never added
+    together, each saying how many of its sessions recorded no tokens."""
+    if not team["others"]:
+        return "%s, %s tokens (%s)" % (some(team["calls"], "call"), volume(team["tokens"]), VOLUME_NOTE)
+    parts = []
+    for cli, total in team["by_cli"].items():
+        parts.append("%s: %s, %s tokens%s" % (cli, some(total["calls"], "call"), volume(total["tokens"]),
+                                             ", %d of %d sessions with no token data" % (total["unknown"], total["sessions"])
+                                             if total["unknown"] else ""))
+    return "; ".join(parts) + " (each CLI's own count, never added together; %s)" % VOLUME_NOTE
+
+
+def tokens_cell(report):
+    return volume(report["cost"]["tokens"]) if not report.get("cli") or report["tokens_known"] else "?"
+
+
+def calls_cell(report):
+    return "{:,}".format(report["cost"]["calls"]) if not report.get("cli") or report["calls_known"] else "?"
+
+
+def merged_cell(report):
+    return "?" if report.get("cli") else str(report["merged"])
 
 
 def share(part, whole):
@@ -957,6 +1059,8 @@ def state_line(report):
             parts.append("up " + age(row["up"]))
         if report["silent"] is not None:
             parts.append("last write %s ago" % age(report["silent"]))
+    if row.get("parent"):
+        parts.append("sub of %s" % row["parent"][:8])
     if row["was"]:
         parts.append("was %s" % row["was"][:8])
     if row["also_pids"]:
@@ -997,6 +1101,8 @@ def pr_word(pr):
 
 def prs_line(report, shown=PR_SHOWN):
     """The PRs a session linked in the window, the latest first, at most `shown` by name."""
+    if report.get("cli"):
+        return "? (not read from %s)" % report["cli"]
     prs = report["prs"]
     if not prs:
         return "none linked"
@@ -1010,6 +1116,8 @@ def prs_line(report, shown=PR_SHOWN):
 
 
 def opened_cell(report):
+    if report.get("cli"):
+        return "?"
     return "%d+%d?" % (report["opened"], report["unchecked"]) if report["unchecked"] else str(report["opened"])
 
 
@@ -1020,6 +1128,8 @@ def commits_cell(report):
 def delivered_line(report):
     """What the session delivered in the window: PRs, commits, milestones."""
     prs = "PRs %d opened, %d merged" % (report["opened"], report["merged"])
+    if report.get("cli"):
+        prs = "PRs ? (%s's links are not read)" % report["cli"]
     if report["unchecked"]:
         prs += " (%d not checked)" % report["unchecked"]
     marks = milestone_brief(report, items=True) if report["ms_state"] != "none" else "(no counter for this project)"
@@ -1029,6 +1139,12 @@ def delivered_line(report):
 def activity_line(report):
     did, runs = report["did"], report["runs"]
     parts = []
+    if report.get("cli"):
+        row, known = report["row"], lambda value: "?" if value is None else "{:,}".format(int(value))
+        if runs["ledger"]:
+            parts.append("runs: %d passed, %d failed" % (runs["pass"], runs["fail"]))
+        return "; ".join(parts + ["calls that write ?", "turns %s" % known(row["turns"]),
+                                  "messages from you %s" % known(row["humans"])])
     if runs["ledger"]:
         parts.append("runs: %d passed, %d failed" % (runs["pass"], runs["fail"]))
     parts += [some(did.writes, "call that writes", "calls that write"), some(did.turns or len(did.end_ids), "turn"),
@@ -1041,6 +1157,12 @@ def activity_line(report):
 
 def cost_line(report):
     did, cost = report["did"], report["cost"]
+    if report.get("cli"):
+        window = report["row"]["context_window"]
+        spent = "%s, %s tokens" % ("%s calls" % calls_cell(report) if report["calls_known"] else "calls ?",
+                                    tokens_cell(report)) if report["tokens_known"] else "no token data"
+        return "%s; context %s now%s" % (spent + (" (the window cut by REPORT_TAIL_MB)" if report["cut"] else ""),
+                                          context_brief(report), " of %s" % volume(window) if window else "")
     parts = ["%s, %s tokens" % (some(cost["calls"], "call"), volume(cost["tokens"]))
              + (" (%s, %s in subagents)" % (some(cost["sub_calls"], "call"), volume(cost["sub_tokens"]))
                 if cost["sub_calls"] else ""),
@@ -1097,8 +1219,8 @@ def table(team, colour):
     """A row per session: SESSION, VERDICT, TOKENS, CALLS, CTX, PRS OPENED, PRS MERGED, COMMITS,
     MILESTONES, the numbers to the right, within WIDTH columns. A name too long for its column
     goes on to the next lines; MILESTONES is what is cut."""
-    rows = [(tidy(r["name"]), r["verdict"].upper(), volume(r["cost"]["tokens"]), "{:,}".format(r["cost"]["calls"]),
-             context_brief(r) + ("!" if r["over"] else ""), opened_cell(r), str(r["merged"]), commits_cell(r),
+    rows = [(tidy(r["name"]), r["verdict"].upper(), tokens_cell(r), calls_cell(r),
+             context_brief(r) + ("!" if r["over"] else ""), opened_cell(r), merged_cell(r), commits_cell(r),
              milestone_brief(r), tone(r)) for r in team["reports"]]
     room = WIDTH - sum(width + 2 for _, width in TABLE_FIXED) - 2      # for the first and the last column
     name = min(max([len("SESSION")] + [columns(row[0]) for row in rows]), room - TABLE_MILESTONES)
@@ -1125,8 +1247,7 @@ def table(team, colour):
 def as_text(team, colour=False):
     out = [clip("TEAM REPORT   %s   last %gh   %d session(s)" % (stamp(team["now"]), team["hours"], len(team["reports"])), WIDTH)]
     out += ["QUOTA " + quota_line(window, team["now"], WIDTH - len("QUOTA ")) for window in team["quota"]]
-    out += field("verdicts", tally(team) or "no session") + field("cost", "%s, %s tokens (input side + output; a cache "
-                                                                  "read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])))
+    out += field("verdicts", tally(team) or "no session") + field("cost", cost_total(team), 3 if team["others"] else 2)
     out += field("waste", waste_line(team)) + field("context", context_line(team))
     for label, text in milestone_header(team):
         out.append(clip("  %s: %s" % (label, text), WIDTH))
@@ -1153,7 +1274,7 @@ def as_markdown(team):
     out = ["# Team report, %s" % stamp(team["now"]), "",
            "Last %g hours, %d session(s): %s." % (team["hours"], len(team["reports"]), tally(team) or "none"), ""]
     out += ["- Quota: %s" % tidy(quota_line(window, team["now"])) for window in team["quota"]]
-    out += ["- Cost: %s, %s tokens (input side + output; a cache read counts in full)" % (some(team["calls"], "call"), volume(team["tokens"])),
+    out += ["- Cost: %s" % cost_total(team),
             "- Largest waste: %s" % waste_line(team), "- Context: %s" % context_line(team)]
     out += ["- %s: %s" % (label[0].upper() + label[1:], text) for label, text in milestone_header(team)]
     if team["reports"]:
@@ -1162,9 +1283,9 @@ def as_markdown(team):
     for report in team["reports"]:
         ctx = "`%s%s`" % (context_brief(report), "!" if report["over"] else "")
         out.append("| %s | **%s** | `%s` | `%s` | %s | `%s` | `%s` | `%s` | %s |" % (
-            tidy(report["name"]).replace("|", "\\|"), report["verdict"].upper(), volume(report["cost"]["tokens"]),
-            "{:,}".format(report["cost"]["calls"]), "**%s**" % ctx if report["over"] else ctx, opened_cell(report),
-            report["merged"], commits_cell(report), milestone_brief(report, "`%d`").replace("|", "\\|")))
+            tidy(report["name"]).replace("|", "\\|"), report["verdict"].upper(), tokens_cell(report),
+            calls_cell(report), "**%s**" % ctx if report["over"] else ctx, opened_cell(report),
+            merged_cell(report), commits_cell(report), milestone_brief(report, "`%d`").replace("|", "\\|")))
     for report in team["reports"]:
         label, said = said_line(report)
         out += ["", "## %s: %s" % (tag(report), tidy(report["name"])), "",
@@ -1177,7 +1298,8 @@ def as_markdown(team):
         if report["row"]["link"]:
             out.append("- Link: <%s>" % report["row"]["link"])
         out += ["- Delivered: %s" % delivered_line(report), "- Activity: %s" % activity_line(report),
-                "- PRs: %s" % ("%d linked" % len(report["prs"]) if report["prs"] else "none linked")]
+                "- PRs: %s" % ("%d linked" % len(report["prs"]) if report["prs"]
+                               else "not read from %s" % report["cli"] if report.get("cli") else "none linked")]
         for pr in reversed(report["prs"]):
             name = "%s#%d" % (pr["repository"], pr["number"])
             out.append("  - %s%s%s" % ("[%s](%s)" % (name, pr["url"]) if pr["url"] else name,
@@ -1201,9 +1323,12 @@ def as_digest(team):
     quota = ", ".join("%s %s %s" % (window["name"], percent(window["used"]), QUOTA_MARK[window["state"]])
                       for window in team["quota"])
     over = sum(1 for report in team["reports"] if report["over"])
-    return "team report %s, last %gh: %s, %s, %s tokens; %s%s%s" % (
-        day(team), team["hours"], some(len(team["reports"]), "session"), some(team["calls"], "call"),
-        volume(team["tokens"]), tally(team) or "no session", "; context %s" % context_line(team) if over else "",
+    spent = "%s, %s tokens" % (some(team["calls"], "call"), volume(team["tokens"]))
+    if team["others"]:
+        spent = ", ".join("%s %s tokens" % (cli, volume(total["tokens"]) + ("+?" if total["unknown"] else ""))
+                          for cli, total in team["by_cli"].items())
+    return "team report %s, last %gh: %s, %s; %s%s%s" % (
+        day(team), team["hours"], some(len(team["reports"]), "session"), spent, tally(team) or "no session", "; context %s" % context_line(team) if over else "",
         "; quota " + quota if quota else "")
 
 
@@ -1241,8 +1366,13 @@ def summary_embed(team):
             "description": "\n".join(clip(line, 400) for line in lines),
             "color": EMBED_COLOURS[colour],
             "fields": [embed_field("Sessions", "**%d**" % len(reports)),
-                       embed_field("Calls", "**%s**" % "{:,}".format(team["calls"])),
-                       embed_field("Tokens", "**%s**" % volume(team["tokens"])),
+                       embed_field("Calls", " \u00b7 ".join("%s **%s**" % (cli, "{:,}".format(total["calls"]))
+                                                             for cli, total in team["by_cli"].items())
+                                   if team["others"] else "**%s**" % "{:,}".format(team["calls"])),
+                       embed_field("Tokens", " \u00b7 ".join("%s **%s**%s" % (cli, volume(total["tokens"]),
+                                                                              "+?" if total["unknown"] else "")
+                                                              for cli, total in team["by_cli"].items())
+                                   if team["others"] else "**%s**" % volume(team["tokens"])),
                        embed_field("Waste", "**%s** \u00b7 %s" % (volume(waste), share(waste, team["tokens"]))
                                    if waste else "none")]}
 
@@ -1254,9 +1384,10 @@ def session_embed(report):
     if did.peak and did.peak != report["context"]:
         context += " \u00b7 peak %s" % volume(did.peak)
     fields = [embed_field("Verdict", "**%s**" % report["verdict"].upper()),
-              embed_field("Tokens", "**%s** \u00b7 %s" % (volume(cost["tokens"]), some(cost["calls"], "call"))),
+              embed_field("Tokens", "**%s** \u00b7 %s" % (tokens_cell(report), some(cost["calls"], "call")
+                                                           if not report.get("cli") or report["calls_known"] else "calls ?")),
               embed_field("Context", context),
-              embed_field("PRs", "**%s** opened \u00b7 **%d** merged" % (opened_cell(report), report["merged"])),
+              embed_field("PRs", "**%s** opened \u00b7 **%s** merged" % (opened_cell(report), merged_cell(report))),
               embed_field("Commits", "**%s**" % commits_cell(report)),
               embed_field("Milestones", milestone_brief(report, "**%d**").replace("NOT SUPPLIED", "**NOT SUPPLIED**"))]
     if report["needs"]:

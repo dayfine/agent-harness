@@ -48,6 +48,20 @@
 # Sessions: every entry of the live registry whose process is alive. With no registry, a
 # session whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes.
 #
+# Other agent CLIs (BOARD_CLIS, as on the board: status-board.sh): a session of another CLI is
+# read by its adapter (dev/lib/agent_sessions_<cli>.py) and listed when it was written in the
+# last BOARD_SESSION_WINDOW_MIN minutes (with --all, also when it was written in the window:
+# ended). It is labelled "<cli> · <project> · <name>" and its state line starts with the CLI.
+# What the CLI does not record is "?", never 0: Codex records no PR links (PRS "?"), no calls
+# that write, and for some sessions no tokens (TOKENS and CALLS "?"). Its cost is the growth of
+# the CLI's own token count over the window. Its verdict follows the rules below, but one that
+# needs a count the CLI lacks is not given: no output only with its tokens and the human's
+# turns, spinning only by its ledger targets, idle-burn never (no scheduled wakes); with no
+# token data and a write in the window it is active. The header's cost, the digest and the
+# Discord summary then give one total per CLI, each with how many of its sessions had no
+# token data: token counts of different vendors are never added together. The context line
+# names each CLI's budget (BOARD_CONTEXT_BUDGET_<CLI>). The QUOTA lines are one per plan.
+#
 # A session's label (dev/lib/agent_sessions.py, "session names"): the label that
 # REPORT_NAMES_FILE gives its id (lines "SESSION-ID-PREFIX<TAB>LABEL"), else the latest
 # "Name: ..." line the human typed in it, else its title; with its project in front, and the
@@ -159,7 +173,8 @@
 #
 # Config: the board's file and variables (dev/status-board.conf.example), of which this
 # script reads BOARD_TRANSCRIPTS_DIR, BOARD_SESSIONS_DIR, BOARD_SESSION_WINDOW_MIN,
-# BOARD_CONTEXT_BUDGET, BOARD_GH_CACHE_SEC and the three BOARD_QUOTA_ variables, and its own.
+# BOARD_CONTEXT_BUDGET, BOARD_GH_CACHE_SEC, the BOARD_QUOTA_ variables, BOARD_CLIS,
+# BOARD_CODEX_DIR and BOARD_CONTEXT_BUDGET_CODEX, and its own.
 # A variable set in the environment wins over the file.
 #   REPORT_STALE_MIN        60
 #   REPORT_IDLE_WAKES       6

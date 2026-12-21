@@ -51,6 +51,7 @@ dev/
   lib/pr-tree.sh               — stacked-PR tree + review/send queue (config: dev/pr-tree.json)
   lib/codex-review.sh          — advisory Codex review of one PR, validated then posted (config: dev/codex-review.env)
   lib/codex-quota.sh           — Codex 5-hour / weekly usage, with --guard exits for pacing
+  lib/agent_sessions_codex.py  — Codex CLI adapter: its sessions and plan quota on the board and team report (BOARD_CLIS)
   lib/codex-push.sh            — the only push Codex runs: current codex/* branch to origin
   lib/memory-dream-due.sh      — is a memory pass due? floor / ceiling / churn / index-fill (config: dev/memory-dream.conf)
   lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused (config: dev/scarce-run.conf)
