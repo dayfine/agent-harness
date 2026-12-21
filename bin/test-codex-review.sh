@@ -72,7 +72,7 @@ check "prompt carries the addendum" 'grep -q FOO_RULE "$T/p"'
 
 # --- end to end against stubs: a git repo, stub gh and codex on PATH ---
 R="$T/repo"; B="$T/bin"; mkdir -p "$R/dev/lib" "$B"
-cp "$ROOT/dev/lib/codex-review.sh" "$R/dev/lib/"
+cp "$ROOT/dev/lib/codex-review.sh" "$ROOT/dev/lib/lane-run.sh" "$R/dev/lib/"
 git -C "$R" init -q -b main && git -C "$R" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 HEAD_SHA=$(git -C "$R" rev-parse HEAD)
 git -C "$R" remote add origin "$R"
@@ -93,12 +93,17 @@ printf 'Reviewed SHA: %s\n## Codex review — t\n## Verdict\nAPPROVED\n' "$HEAD_
 echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
 EOF
 chmod +x "$B/gh" "$B/codex"
-run() { (cd "$R" && PATH="$B:$PATH" CODEX_REVIEW_REPO=o/r CODEX_REVIEW_BASE=origin/main REPORT_DIR="$T/rep" sh dev/lib/codex-review.sh "$@"); }
+LS="$T/lanes"
+run() { (cd "$R" && PATH="$B:$PATH" LANE_RUN_STATE="$LS" LANE_RUN_NOTIFY="echo >>$T/notified" CODEX_REVIEW_REPO=o/r CODEX_REVIEW_BASE=origin/main REPORT_DIR="$T/rep" sh dev/lib/codex-review.sh "$@"); }
 check "e2e posts" 'run 7 --force >"$T/out" 2>&1 && grep -q "posted review 99" "$T/out"'
 check "codex ran read-only" 'grep -q -- "exec -s read-only --ephemeral" "$T/codex-args"'
 check "post pinned to SHA" 'grep -q "commit_id=$HEAD_SHA" "$T/posted"'
 check "worktree removed" '[ -z "$(ls "$R/.claude/worktrees" 2>/dev/null)" ]'
 check "usage logged" 'grep -q "7 $HEAD_SHA in=5 cached=0 out=2" "$R"/dev/_tmp/codex/reviews-*.log'
+check "codex ran through the lane launcher" 'awk -F"\t" "\$2 == \"close\" && \$4 == \"codex\"" "$LS/runs.tsv" | grep -q "prompt.txt	exit=0 dur=" && grep -q "codex run done" "$T/notified"'
+mkdir -p "$LS/slots/codex"; echo $$ > "$LS/slots/codex/pid"
+check "a busy Codex plan: not reviewed, not posted" 'rm -f "$T/posted"; ! run 7 --force >"$T/out" 2>&1 && grep -q "already has an unattended run" "$T/out" && [ ! -f "$T/posted" ]'
+rm -r "$LS/slots/codex"
 check "reader disagreement blocks post" 'rm -f "$T/posted"; ! CODEX_REVIEW_READER="echo rework" run 7 --force >/dev/null 2>&1 && [ ! -f "$T/posted" ]'
 check "off switch" 'CODEX_REVIEW=off run 7 | grep -q disabled'
 check "cap holds" 'CODEX_REVIEW_MAX_PER_DAY=1 CODEX_REVIEW_SAMPLE=1 run 7 | grep -q "daily cap"'

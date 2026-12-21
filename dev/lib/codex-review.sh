@@ -52,6 +52,10 @@
 #   1st heading : ## Codex review — <PR title>
 #   one         : ## Verdict, next non-blank line APPROVED | NEEDS_REWORK
 #
+# The codex run goes through dev/lib/lane-run.sh when it is beside this script:
+# one unattended run per plan, recorded in its runs log, the human told at the
+# end (LANE_* settings there). Without it, codex runs directly.
+#
 # Needs gh (authenticated), jq, git, codex.
 set -eu
 
@@ -237,14 +241,21 @@ git -C "$ROOT" worktree add --detach "$WT" "$SHA" >/dev/null
 record_run "$RUN_LOG" "$PR" "$SHA"
 
 MODEL_ARGS=""; [ -n "${CODEX_MODEL:-}" ] && MODEL_ARGS="-m $CODEX_MODEL"
+# An unattended run on the Codex plan goes through the lane launcher beside this
+# script (.agents/rules/lanes.md): it holds the plan's one slot, records the run
+# and stops it whole. Its stdout and stderr are codex's own.
+set --
+LANE_RUN="$(cd "$(dirname "$0")" && pwd)/lane-run.sh"
+[ ! -f "$LANE_RUN" ] || set -- sh "$LANE_RUN" run --cli codex --task "$PROMPT" --
 T0=$(date +%s); RC=0
 # -s read-only is explicit so a user config with workspace-write cannot make
 # the reviewer writable. Plain `codex exec`, not `codex exec review`: the latter
 # refuses a custom prompt alongside --base.
 # shellcheck disable=SC2086
-codex -C "$WT" exec -s read-only --ephemeral --json $MODEL_ARGS -o "$REPORT" "$(cat "$PROMPT")" \
+"$@" codex -C "$WT" exec -s read-only --ephemeral --json $MODEL_ARGS -o "$REPORT" "$(cat "$PROMPT")" \
   >"$REPORT.events.jsonl" 2>"$REPORT.stderr" || RC=$?
 finish_run "$RUN_LOG" "$PR" "$SHA" "$(usage_fields "$REPORT.events.jsonl") wall=$(( $(date +%s) - T0 ))s"
+[ "$RC" = 0 ] || ! grep -q '^lane-run: REFUSED' "$REPORT.stderr" || { echo "codex-review: the Codex plan already has an unattended run (sh $LANE_RUN list); not reviewed" >&2; exit 1; }
 [ "$RC" = 0 ] || { echo "codex-review: codex exec failed (stderr in $REPORT.stderr)" >&2; exit 1; }
 
 validate_report "$REPORT" "$SHA" || { echo "codex-review: report at $REPORT did not validate; NOT posted" >&2; exit 1; }

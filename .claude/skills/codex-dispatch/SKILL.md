@@ -64,7 +64,10 @@ happened. So:
    - the formatter shows no diff;
    - paste the test command's result line and the pushed SHA;
    - write `CANNOT: <why>` instead of claiming something it could not do.
-3. **Route it.** Locally: `codex exec` in a worktree. Cloud:
+3. **Route it.** Locally: `codex exec` in a worktree, started through the lane
+   launcher, which holds the plan's one unattended slot and tells you when it
+   ends: `sh dev/lib/lane-run.sh run --cli codex --task BRIEF.md -- codex -C
+   <worktree> exec "$(cat BRIEF.md)"` (`.agents/rules/lanes.md`). Cloud:
    `codex cloud exec --env <environment id>`, then poll its status. On GitHub,
    an `@codex` comment on the issue also starts a cloud task.
 4. **Judge by the push, never the reply**: the PR's SHA, its file list and CI.
