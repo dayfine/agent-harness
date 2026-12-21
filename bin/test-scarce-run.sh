@@ -14,7 +14,17 @@ SH=${TEST_SH:-sh}
 PASS=0
 FAIL=0
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+# Every process a test starts in the background is listed in $T/pids and
+# stopped here, also when the run is cut short.
+cleanup() {
+  if [ -f "$T/pids" ]; then
+    while read -r p; do kill -s KILL "$p" 2> /dev/null || true; done < "$T/pids"
+  fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 HEADER=$(printf 'time\tevent\tid\tresource\ttarget\tkind\tresult\tat\tmeasure\tcwd\tsession\tquestion\tprediction\tchange\tnote')
 
 ok() { echo "  PASS: $1"; PASS=$((PASS + 1)); }
@@ -44,7 +54,7 @@ sr() { # scarce-run.sh arguments; sets RC, both streams in $D/out. Env for one c
   RC=0
   # shellcheck disable=SC2086
   (cd "$D/repo" && env HOME="$T/home" XDG_STATE_HOME="$T/xdg" SCARCE_SESSION= CLAUDE_CODE_SESSION_ID= \
-    SCARCE_RUN_CONF="$CONF" ${RUN_ENV:-} "$SH" "$SR" "$@") > "$D/out" 2>&1 || RC=$?
+    SCARCE_RUN_ID= SCARCE_RUN_HUMAN= SCARCE_RUN_CONF="$CONF" ${RUN_ENV:-} "$SH" "$SR" "$@") > "$D/out" 2>&1 || RC=$?
   RUN_ENV=
   : > "$D/results"
 }
@@ -77,6 +87,7 @@ events() { awk -F '\t' -v e="$1" '$2 == e { n++ } END { print n + 0 }' "$LEDGER"
 field() { # event, field number: that field of the last such event
   awk -F '\t' -v e="$1" -v f="$2" '$2 == e { v = $f } END { print v }' "$LEDGER"
 }
+log_has() { grep -q -- "$1" "$(sed -n 's/^log: //p' "$D/out")"; }
 fields_ok() { awk -F '\t' 'NF != 15 { bad = 1 } END { exit bad }' "$LEDGER"; }
 
 echo "scarce-run: usage"
@@ -86,11 +97,11 @@ check "no command: exit 4" '[ "$RC" -eq 4 ]'
 sr --help
 check "--help prints the usage" '[ "$RC" -eq 0 ] && out_has "scarce-run.sh run "'
 helps=0
-for c in run check open trial close amend replan unpark status; do
+for c in run check open trial close amend replan unpark status verify shims; do
   sr "$c" --help
   if [ "$RC" -eq 0 ] && out_has "scarce-run.sh run "; then helps=$((helps + 1)); fi
 done
-check "--help on every command" '[ "$helps" -eq 9 ]'
+check "--help on every command" '[ "$helps" -eq 11 ]'
 sr run --target a --kind verification
 check "run without a command: exit 4" '[ "$RC" -eq 4 ]'
 sr run --kind verification -- true
@@ -351,6 +362,145 @@ if [ "$SAME" != "0 3 " ]; then
   for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
   sed "s/^/    ledger: /" "$LEDGER"
 fi
+
+echo "scarce-run: what the command started is stopped too"
+# The command leaves a child behind and waits on it; the child is listed for
+# the cleanup trap. gone FILE: the pid in FILE ends within 10 s.
+cat > "$T/spawn.sh" << 'EOF'
+sleep 300 &
+echo "$!" >> "$2"
+echo "$!" > "$1"
+wait
+EOF
+gone() {
+  pid=$(cat "$1" 2> /dev/null) || return 1
+  [ -n "$pid" ] || return 1
+  i=0
+  while kill -0 "$pid" 2> /dev/null && [ "$i" -lt 10 ]; do i=$((i + 1)); sleep 1; done
+  ! kill -0 "$pid" 2> /dev/null
+}
+new group-timeout "SCARCE_RUN_TIMEOUT=2"
+sr run --target cp-1 --kind verification -- sh "$T/spawn.sh" "$D/grandchild" "$T/pids"
+check "time limit: the command's own child is stopped too" '[ "$RC" -eq 10 ] && [ "$(field trial 8)" = timeout ] && gone "$D/grandchild"'
+new group-term
+(cd "$D/repo" && exec env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target cp-1 --kind verification -- sh "$T/spawn.sh" "$D/grandchild" "$T/pids") > "$D/out" 2>&1 &
+pid=$!
+echo "$pid" >> "$T/pids"
+i=0
+until [ -s "$D/grandchild" ] || [ "$i" -ge 30 ]; do i=$((i + 1)); sleep 1; done
+kill -TERM "$pid"
+RC=0
+wait "$pid" || RC=$?
+check "TERM: the command's own child is stopped too" '[ "$RC" -eq 1 ] && [ "$(field close 15)" = "exit=143" ] && gone "$D/grandchild"'
+
+echo "scarce-run: verify"
+new verify
+sr verify --resource dev-a
+check "outside a launch: refused, exit 3, with the fix" '[ "$RC" -eq 3 ] && out_has "^scarce-run: refused \[verify\] this command uses resource dev-a, and SCARCE_RUN_ID is not set" && out_has "scarce-run.sh run --target <target> --kind <kind> --resource dev-a -- <command>"'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+sr verify --resource dev-a
+check "the human's override: exit 0, and nothing printed" '[ "$RC" -eq 0 ] && [ ! -s "$D/out" ]'
+sr run --target cp-1 --kind verification --resource dev-a -- "$SH" "$SR" verify --resource dev-a
+check "inside a launch on the resource: allowed" '[ "$RC" -eq 0 ]'
+id=$(field open 3)
+sr run --target cp-2 --kind verification --resource dev-a -- "$SH" "$SR" verify --resource dev-b --command bench-run
+check "inside a launch on another resource: refused, so the trial fails" '[ "$RC" -eq 10 ] && log_has "refused \[verify\] bench-run uses resource dev-b, and launch .* is on resource dev-a, not dev-b"'
+RUN_ENV="SCARCE_RUN_ID=$id"
+sr verify --resource dev-a
+check "a closed launch: refused" '[ "$RC" -eq 3 ] && out_has "launch $id is closed"'
+RUN_ENV="SCARCE_RUN_ID=20000101T000000Z-1"
+sr verify --resource dev-a
+check "an id that the ledger does not know: refused" '[ "$RC" -eq 3 ] && out_has "names no launch in the ledger"'
+sr open --target cp-3 --kind verification --resource dev-a
+id=$(cat "$D/out")
+RUN_ENV="SCARCE_RUN_ID=$id"
+sr verify --resource dev-a
+check "a launch from open, still open: allowed" '[ "$RC" -eq 0 ] && [ ! -s "$D/out" ]'
+sr close "$id" --exit 0
+sr verify --resource "dev a"
+check "verify: a resource with a blank is a usage error" '[ "$RC" -eq 4 ]'
+sr verify dev-a
+check "verify: a stray argument is a usage error" '[ "$RC" -eq 4 ]'
+check "verify records nothing" '[ "$(events open)" -eq 3 ] && fields_ok'
+
+echo "scarce-run: the gate holds the key"
+new keys "SCARCE_KEYS='
+# resource variable command
+bench BENCH_TOKEN printf %s made-up-token-42
+broken BENCH_TOKEN false
+'" "SCARCE_RESULT_CMD='env > \"$T/keys/result-env\"'"
+seen() { sr run --target "$1" --kind verification --resource "$2" -- sh -c 'printf "%s" "${BENCH_TOKEN:-none}" > "$1"' sh "$D/seen.$1"; }
+seen cp-1 bench
+check "a launch on the resource: its command gets the key" '[ "$RC" -eq 0 ] && [ "$(cat "$D/seen.cp-1")" = made-up-token-42 ]'
+check "the key is in no ledger line, log or verdict" '! grep -r -q made-up-token-42 "$D/state" "$D/out" && log_has "^=== keys given: 1"'
+check "nor in the result command's environment" '[ -s "$D/result-env" ] && ! grep -q made-up-token-42 "$D/result-env"'
+seen cp-2 other
+check "a launch on another resource gets no key" '[ "$RC" -eq 0 ] && [ "$(cat "$D/seen.cp-2")" = none ]'
+seen cp-3 broken
+check "a key that cannot be had: the command does not start, the trial is aborted" '[ "$RC" -eq 1 ] && [ ! -e "$D/seen.cp-3" ] && [ "$(field trial 7)" = aborted ] && out_has "^note: the key BENCH_TOKEN for resource broken could not be had"'
+check "and the launch is closed" '[ "$(events open)" -eq "$(events close)" ]'
+new keys-bad "SCARCE_KEYS='bench 9TOKEN printf x'"
+sr run --target cp-1 --kind verification --resource bench -- true
+check "a key line with a bad variable name: exit 4 before a launch opens" '[ "$RC" -eq 4 ] && out_has "not a variable name" && [ ! -e "$LEDGER" ]'
+
+echo "scarce-run: shims"
+new shims "SCARCE_GUARD_COMMANDS='
+# name resource
+bench-run bench
+flash-tool bench
+old-tool bench
+'"
+mkdir -p "$D/real" "$D/shims"
+printf '#!/bin/sh\necho "REAL bench-run $*"\n' > "$D/real/bench-run"
+printf '#!/bin/sh\necho mine\n' > "$D/shims/flash-tool"
+chmod 755 "$D/real/bench-run" "$D/shims/flash-tool"
+sr shims --dir "$D/shims"
+check "one shim per command; a file that is not a shim is left as it is: exit 1" '[ "$RC" -eq 1 ] && [ -x "$D/shims/bench-run" ] && [ -x "$D/shims/old-tool" ] && [ "$(sed -n 2p "$D/shims/flash-tool")" = "echo mine" ] && out_has "left .*/flash-tool as it is"'
+# RUN_ENV is split at blanks: PATH goes in it without the folders that have one.
+SAFE_PATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -v '[[:space:]]' | paste -s -d : -)
+SP="$D/shims:$D/real:$SAFE_PATH"
+shim() { # PATH, arguments: the bench-run shim by its path; sets RC, output in $D/out
+  RC=0
+  p=$1
+  shift
+  # shellcheck disable=SC2086
+  (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_RUN_ID= SCARCE_RUN_HUMAN= PATH="$p" ${RUN_ENV:-} \
+    "$SH" "$D/shims/bench-run" "$@") > "$D/out" 2>&1 || RC=$?
+  RUN_ENV=
+}
+shim "$SP" cp-1
+check "outside a launch the shim refuses: exit 3, the real command does not run" '[ "$RC" -eq 3 ] && out_has "refused \[verify\] bench-run uses resource bench" && ! out_has REAL'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+shim "$SP" cp-1
+check "the human's override runs the real command" '[ "$RC" -eq 0 ] && out_has "^REAL bench-run cp-1$"'
+RUN_ENV="PATH=$SP"
+sr run --target cp-1 --kind verification --resource bench -- bench-run cp-1 --fast
+check "inside a launch on its resource: the real command runs, called by name" '[ "$RC" -eq 0 ] && log_has "^REAL bench-run cp-1 --fast$"'
+RUN_ENV="PATH=$SP"
+sr run --target cp-2 --kind verification --resource other -- bench-run cp-2
+check "inside a launch on another resource: refused, so the trial fails" '[ "$RC" -eq 10 ] && log_has "refused \[verify\] bench-run" && ! log_has "^REAL"'
+sr shims --dir "$D/shims2"
+ln -s "$D/shims" "$D/shimlink"
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+shim "$D/shimlink:$D/shims:$D/shims2:$D/real:$PATH" cp-1
+check "other shim folders and a link to this one are skipped: no loop" '[ "$RC" -eq 0 ] && out_has "^REAL bench-run cp-1$"'
+RUN_ENV="SCARCE_RUN_HUMAN=1"
+shim "$D/shims:$D/shims2:/usr/bin:/bin" cp-1
+check "no real command on PATH: exit 127" '[ "$RC" -eq 127 ] && out_has "no bench-run on PATH besides the shims"'
+echo "SCARCE_GUARD_COMMANDS='bench-run bench-b'" >> "$CONF"
+sr shims --dir "$D/shims"
+check "run again: a dropped command's shim is removed, a file that is not ours is kept" '[ "$RC" -eq 0 ] && [ ! -e "$D/shims/old-tool" ] && out_has "^removed: .*/old-tool" && [ "$(sed -n 2p "$D/shims/flash-tool")" = "echo mine" ]'
+RUN_ENV="PATH=$SP"
+sr run --target cp-3 --kind verification --resource bench -- bench-run cp-3
+check "and the rewritten shim guards the new resource" '[ "$RC" -eq 10 ] && log_has "uses resource bench-b, and launch .* is on resource bench, not bench-b"'
+echo "SCARCE_GUARD_COMMANDS='../bench-run bench'" >> "$CONF"
+sr shims --dir "$D/shims3"
+check "a name with a slash: exit 4, nothing written" '[ "$RC" -eq 4 ] && [ ! -e "$D/shims3" ]'
+echo "SCARCE_GUARD_COMMANDS='bench-run'" >> "$CONF"
+sr shims --dir "$D/shims3"
+check "a line with no resource: exit 4" '[ "$RC" -eq 4 ] && [ ! -e "$D/shims3" ]'
+sr shims
+check "shims needs --dir: exit 4" '[ "$RC" -eq 4 ]'
 
 echo "scarce-run: G6 ramp-up brief"
 brief() { # class, globs [, status]: the template with every placeholder filled, in $D/briefs

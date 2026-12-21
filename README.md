@@ -30,7 +30,7 @@ your project.
     standing-rules.md          — the block every dispatched agent definition carries
     long-chain-ownership.md    — scripts wait, agents decide: runner, handoff, CI waits, budgets
     memory-consolidation.md    — "dreaming": curate the memory store on a churn-adaptive cadence; cross-repo tiers
-    scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking, untrusted cheaper tier; agents read verdicts
+    scarce-runs.md             — runs on a scarce device: gate, streak stop, re-plan, parking, untrusted cheaper tier, a check at the resource for any CLI; agents read verdicts
     ramp-up-brief.md           — the one-page brief a new problem class needs before its first probe on a scarce device
   standing-rules.conf          — which agents must carry which standing-rules roles
 .claude/skills/
@@ -53,7 +53,7 @@ dev/
   lib/codex-quota.sh           — Codex 5-hour / weekly usage, with --guard exits for pacing
   lib/codex-push.sh            — the only push Codex runs: current codex/* branch to origin
   lib/memory-dream-due.sh      — is a memory pass due? floor / ceiling / churn / index-fill (config: dev/memory-dream.conf)
-  lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused (config: dev/scarce-run.conf)
+  lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused; verify, key and shims bind the resource for any agent CLI (config: dev/scarce-run.conf)
   lib/scarce-run-hook.sh       — PreToolUse hook: refuses the raw scarce-run command outside scarce-run.sh
   lib/heavy-run.sh             — heavy-job launcher: slots, low priority, own process group, stops the group at the end; list, reap
   lib/machine-watch.sh         — processor and memory per agent session, orphans, disk and load limits; --alert pushes (program: machine_watch.py)
