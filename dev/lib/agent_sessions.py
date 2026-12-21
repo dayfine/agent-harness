@@ -24,17 +24,21 @@ once:
              "Name: ..." line the human typed, else its title), with its project;
              window_start, entries_from: the lines of a transcript written since a
              moment, read from its end with a byte cap
+  other CLIs board_clis, other_clis, reads_claude: the CLIs BOARD_CLIS lists; adapter_rows,
+             record_row, nest_rows, cli_labels: their sessions as the board's rows;
+             plan_windows: every plan's quota windows (see "other agent CLIs" below)
 
 The board's variables (dev/status-board.conf.example says what each is for):
   BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
   BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB
-  BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT
+  BOARD_QUOTA_LOG BOARD_QUOTA_CRITICAL_HOURS BOARD_QUOTA_CRITICAL_PCT BOARD_CLIS
+  BOARD_CODEX_DIR BOARD_CONTEXT_BUDGET_<CLI>
 and REPORT_NAMES_FILE, the file that gives sessions their names (see "session names" below).
 
 The registry and transcript formats are not a documented interface and may change: every
 field is read as optional.
 """
-import argparse, glob, json, os, re, shutil, signal, subprocess, sys, time, unicodedata
+import argparse, glob, importlib, json, os, re, shutil, signal, subprocess, sys, time, unicodedata
 from datetime import datetime, timezone
 
 PROG = "agent-sessions"     # the caller sets its own name
@@ -362,11 +366,14 @@ def quota_windows(now):
     end that decides the state when it is before the reset, and the pace it comes from
     (window or recent)."""
     path = os.path.expanduser(setting("BOARD_QUOTA_LOG", os.path.join(STATE_DIR, "quota-log.tsv")))
-    hours, pct = int_setting("BOARD_QUOTA_CRITICAL_HOURS", 12), int_setting("BOARD_QUOTA_CRITICAL_PCT", 90)
-    runaway = int_setting("BOARD_QUOTA_RUNAWAY_X", 4)
-    stretch = int_setting("BOARD_QUOTA_RUNAWAY_HOURS", 3)
     rows = quota_rows(path, now)
-    return [quota_window(name, kind, length, rows, now, hours, pct, runaway, stretch) for name, kind, length in QUOTA_WINDOWS]
+    return [quota_window(name, kind, length, rows, now, *quota_settings()) for name, kind, length in QUOTA_WINDOWS]
+
+
+def quota_settings():
+    """(critical hours, critical percent, runaway times, runaway hours): the rule of every plan."""
+    return (int_setting("BOARD_QUOTA_CRITICAL_HOURS", 12), int_setting("BOARD_QUOTA_CRITICAL_PCT", 90),
+            int_setting("BOARD_QUOTA_RUNAWAY_X", 4), int_setting("BOARD_QUOTA_RUNAWAY_HOURS", 3))
 
 
 def about(seconds):
@@ -1070,3 +1077,166 @@ def entries_from(path, offset, start, wanted=None, unwanted=None):
             when = stamp if stamp is not None else when
             if when is None or when >= start:
                 yield when, entry
+
+
+# ---------- other agent CLIs ----------
+# Everything above reads Claude Code ("claude", built in). Another agent CLI is read by an
+# adapter: a module agent_sessions_<cli>.py beside this file with two functions,
+#   sessions(now, window)  a list of records: the CLI's sessions written within window seconds
+#   quota(now)             a list of readings: the plan's usage windows
+# A record is a dict and every field is optional: cli, id, parent (the session that started
+# it), cwd, branch, started and last_activity (epoch seconds), state (busy, idle, waiting or
+# unknown) and state_since, tokens (over the window: input, cache_read, cache_write, output,
+# total and calls, any of them None when the CLI does not record it; the whole of it None
+# when the CLI records no tokens for the session), turns and humans (turns in the window, and
+# those the human started), context (tokens the latest call read), context_window (the model's
+# limit), goal, title, last_message and last_message_time. A reading is a dict: plan (the
+# plan's name, as the quota line names it), window (its length in words: 5h, week), length
+# (seconds), epoch (when it was read), pct (0-100) and resets (epoch). An adapter returns []
+# rather than raise; one that is missing or raises costs a note, never the board.
+# BOARD_CLIS lists the CLIs a machine uses (default claude). Token counts of different CLIs
+# are never added together: each is its own vendor's count.
+
+CLI_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+CLI_STATES = ("busy", "idle", "waiting")
+_adapters = {}
+
+
+def board_clis():
+    """The CLIs of BOARD_CLIS (spaces or commas between them), in order; default ["claude"]."""
+    names = []
+    for name in re.split(r"[\s,]+", setting("BOARD_CLIS", "claude").strip().lower()):
+        if name and name not in names:
+            names.append(name)
+    return names or ["claude"]
+
+
+def other_clis():
+    return [name for name in board_clis() if name != "claude"]
+
+
+def reads_claude():
+    return "claude" in board_clis()
+
+
+def context_budget(cli):
+    """The context budget of one CLI's sessions: BOARD_CONTEXT_BUDGET_<CLI>, else BOARD_CONTEXT_BUDGET."""
+    return int_setting("BOARD_CONTEXT_BUDGET_" + cli.upper(), int_setting("BOARD_CONTEXT_BUDGET", 150000))
+
+
+def adapter(cli):
+    """(the adapter module of a CLI, None), or (None, why there is none)."""
+    if cli not in _adapters:
+        module = "agent_sessions_" + cli
+        if not CLI_NAME.match(cli):
+            _adapters[cli] = (None, "BOARD_CLIS: %s is not a CLI name" % clip(cli, 20))
+        else:
+            try:
+                _adapters[cli] = (importlib.import_module(module), None)
+            except ImportError as error:
+                _adapters[cli] = (None, "no adapter for %s (dev/lib/%s.py)" % (cli, module)
+                                  if getattr(error, "name", None) == module else
+                                  "the %s adapter did not load: %s" % (cli, type(error).__name__))
+            except Exception as error:  # an adapter is best effort: it must not take the board down
+                _adapters[cli] = (None, "the %s adapter did not load: %s" % (cli, type(error).__name__))
+    return _adapters[cli]
+
+
+def adapter_call(cli, function, notes, *args):
+    """The dicts an adapter's function returns; [] and a note when it is missing or fails."""
+    module, why = adapter(cli)
+    if module is None:
+        if why not in notes:
+            notes.append(why)
+        return []
+    try:
+        found = getattr(module, function)(*args)
+    except Exception as error:  # the CLI's formats are not documented: a surprise costs a note
+        notes.append("%s %s could not be read: %s" % (cli, function, type(error).__name__))
+        return []
+    return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+
+
+def record_number(record, key):
+    value = record.get(key)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else None
+
+
+def record_row(cli, record, now):
+    """One adapter record as a row of the board (the keys of session_row()), with cli, parent,
+    budget, tokens (the record's, None when unknown), turns, humans and the record's last
+    message. A field the record lacks is None or "", which the board prints as "?" or leaves out."""
+    text = lambda key: record[key] if isinstance(record.get(key), str) else ""
+    ago = lambda key: now - record_number(record, key) if record_number(record, key) is not None else None
+    session, cwd, state = text("id") or "?", text("cwd"), text("state")
+    context = record_number(record, "context")
+    tokens = record.get("tokens") if isinstance(record.get("tokens"), dict) else None
+    row = {"id": session, "cli": cli, "subs": [], "type": "", "age": ago("last_activity"),
+           "context": int(context) if context is not None else None,
+           "context_window": record_number(record, "context_window"),
+           "project": repo_name(cwd), "branch": text("branch") or "-",
+           "title": text("title") or session[:8], "status": state if state in CLI_STATES else "",
+           "status_age": ago("state_since"), "kind": cli, "pr": None, "pending": 0, "recap": "", "recap_age": None,
+           "cwd": cwd, "up": ago("started"), "transcript_title": text("title"), "was": "", "also_pids": [],
+           "link": "", "parent": text("parent"), "budget": context_budget(cli), "tokens": tokens,
+           "turns": record_number(record, "turns"), "humans": record_number(record, "humans"),
+           "goal": text("goal"), "last_message": text("last_message"),
+           "last_message_age": ago("last_message_time")}
+    row["stale"] = row["status"] == "busy" and row["age"] is not None and row["age"] > STALE_AFTER
+    return row
+
+
+def adapter_rows(now, window, notes):
+    """The rows of every other CLI's sessions written within window seconds, unlabelled."""
+    return [record_row(cli, record, now) for cli in other_clis()
+            for record in adapter_call(cli, "sessions", notes, now, window)]
+
+
+def cli_labels(rows):
+    """Put its CLI in front of the label of each adapter row (after label_rows())."""
+    for row in rows:
+        if row.get("cli"):
+            row["label"] = "%s \u00b7 %s" % (row["cli"], row["label"])
+    return rows
+
+
+def nest_rows(rows):
+    """Adapter rows with a parent among the rows go under it, as its subagents."""
+    by_id = dict((row["id"], row) for row in rows if row.get("cli"))
+    kept = []
+    for row in rows:
+        parent = by_id.get(row.get("parent")) if row.get("cli") else None
+        if parent is not None and parent is not row:
+            parent["subs"].append(dict(row, title=row["transcript_title"] or row["id"][:8]))
+        else:
+            kept.append(row)
+    for row in kept:
+        row["subs"].sort(key=lambda sub: sub["age"] if sub["age"] is not None else float("inf"))
+    return kept
+
+
+def plan_windows(now, notes=None):
+    """Every plan's quota windows: Claude's from the quota log (when BOARD_CLIS lists claude),
+    then each other CLI's from its adapter's readings, the longest window first, by the same
+    rule (quota_window). With another CLI listed, every window's name starts with its plan
+    ("claude week", "codex 5h"); key is the name that --quota-alert puts in its key, which for
+    Claude's windows stays "week" and "5h"."""
+    notes = [] if notes is None else notes
+    windows = quota_windows(now) if reads_claude() else []
+    if other_clis():
+        for window in windows:
+            window["key"], window["name"] = window["name"], "claude " + window["name"]
+    for cli in other_clis():
+        groups = {}
+        for reading in adapter_call(cli, "quota", notes, now):
+            epoch, pct, resets, length = (quota_number(reading.get(key)) for key in ("epoch", "pct", "resets", "length"))
+            if None in (epoch, pct, resets, length) or length <= 0 or epoch > now:
+                continue
+            plan = " ".join(clean(reading.get("plan") or cli).split())[:30]
+            name = "%s %s" % (plan, " ".join(clean(reading.get("window") or about(length)).split())[:10])
+            groups.setdefault((length, name), []).append({"epoch": epoch, "x_pct": pct, "x_resets": resets})
+        for (length, name), rows in sorted(groups.items(), key=lambda group: (-group[0][0], group[0][1])):
+            window = quota_window(name, "x", length, sorted(rows, key=lambda row: row["epoch"]), now, *quota_settings())
+            window["key"] = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")
+            windows.append(window)
+    return windows

@@ -32,7 +32,7 @@ unset BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCR
   REPORT_NO_OUTPUT_TOKENS REPORT_MILESTONES REPORT_MILESTONES_TIMEOUT \
   NOTIFY_ATTENTION_FILE NOTIFY_DISCORD_WEBHOOK_URL NOTIFY_DISCORD_WEBHOOK_FILE NOTIFY_DISCORD_MENTION \
   SCARCE_RUN_CONF SCARCE_LEDGER SCARCE_STREAK_LIMIT SCARCE_REPLAN_LIMIT SCARCE_ACCEPT_PASSES \
-  GH CLAUDE_CONFIG_DIR FAKE_GH_FAIL
+  GH CLAUDE_CONFIG_DIR FAKE_GH_FAIL BOARD_CLIS BOARD_CODEX_DIR BOARD_CONTEXT_BUDGET_CODEX CODEX_HOME
 mkdir -p "$T/home" "$T/config" "$T/state" "$T/bin" "$T/fake" "$T/sessions" "$T/beta"
 export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" FAKE="$T/fake"
 export TZ=UTC NOTIFY_DESKTOP=0
@@ -1112,6 +1112,84 @@ ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" milestones --ch
 is "a project with no counter: usage error" "$RC" 4
 ms sh "$R" milestones --config "$T/board.conf"
 is "milestones without --check: usage error" "$RC" 4
+
+echo "team-report: another CLI (BOARD_CLIS=\"claude codex\")"
+# Three made-up Codex sessions: one in alpha whose turn ended asking the human, one in beta (no
+# git, no ledger) busy with no token count at all, one in alpha last written two hours ago
+# (ended: shown with --all only).
+python3 - "$T/codex" "$NOW" "$T/alpha" <<'EOF'
+import json, os, sys, time
+home, now, cwd = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+iso = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago))
+usage = lambda total: {"input_tokens": total - 1000, "cached_input_tokens": total // 2, "output_tokens": 1000,
+                       "total_tokens": total}
+def count(ago, total, five):
+    return {"timestamp": iso(ago), "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": usage(total), "last_token_usage": usage(40000),
+                                                        "model_context_window": 258400},
+                        "rate_limits": {"limit_id": "codex", "primary": {"used_percent": five, "window_minutes": 300,
+                                                                          "resets_at": now + 9000},
+                                        "secondary": None}}}
+def session(ident, written, lines, where=cwd):
+    folder = os.path.join(home, "sessions", "2026", "01", "12")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "rollout-2026-01-12T10-00-00-%s.jsonl" % ident)
+    meta = {"timestamp": iso(3000), "type": "session_meta",
+            "payload": {"id": ident, "cwd": where, "timestamp": iso(3000), "git": {"branch": "feature/login"}}}
+    with open(path, "w") as f:
+        f.write("".join(json.dumps(line) + "\n" for line in [meta] + lines))
+    os.utime(path, (now - written, now - written))
+started = lambda ago: {"timestamp": iso(ago), "type": "event_msg",
+                       "payload": {"type": "task_started", "turn_attribution": {"turn_trigger": "user"}}}
+session("cxwait01", 60, [started(2000), count(1900, 100000, 30.0), count(1000, 160000, 32.0),
+                         {"timestamp": iso(60), "type": "event_msg",
+                          "payload": {"type": "task_complete", "last_agent_message": "Made up.\nNeeds you: pick a name."}}])
+session("cxnotok1", 30, [started(100)], os.path.join(os.path.dirname(cwd), "beta"))
+session("cxended1", 7200, [started(7300), count(7250, 5000, 1.0)])
+with open(os.path.join(home, "session_index.jsonl"), "w") as f:
+    f.write(json.dumps({"id": "cxwait01", "thread_name": "Made-up codex title"}) + "\n")
+EOF
+quota_log "$T/state/agent-harness/quota-log.tsv" "0 - - 21 574560"
+# cx [option...]: the report on the made-up Codex folder, with BOARD_CLIS="$CLIS"
+cx() { run TEAM_REPORT_NOW="$NOW" GH="$T/bin/gh" TEAM_REPORT_NOTIFY="$T/bin/notify" BOARD_CODEX_DIR="$T/codex" \
+  BOARD_CLIS="$CLIS" sh "$R" --config "$T/board.conf" "$@"; }
+CLIS="" cx
+hasnt "without BOARD_CLIS no Codex session or plan is read" "$OUT" "codex"
+CLIS="claude codex" cx
+is "a quota line per plan, each named" "$(printf '%s\n' "$OUT" | grep '^QUOTA' | cut -c1-31)" "QUOTA claude week 21% used, 5% 
+QUOTA codex 5h 32% used, 50% el"
+COST=$(printf '%s\n' "$OUT" | grep -m1 -A2 '^  cost ' | sed 's/^  *//' | tr '\n' ' ' | tr -s ' ')
+has "the cost is per CLI and says what it lacks" "$COST" \
+  "cost claude: 64 calls, 7.1M tokens; codex: 2 calls, 160k tokens, 1 of 2 sessions with no token data"
+has "and is never added up" "$COST" "(each CLI's own count, never added together;"
+has "the context line names each CLI's budget" "$OUT" "over their budget (claude 150k, codex 150k)"
+has "a Codex session asking the human waits on you" "$(block 'codex · alpha · Made-up codex title')" \
+  "WAITING ON YOU   codex · alpha · Made-up codex title"
+has "for as long as its turn has been over" "$(block 'Made-up codex title')" "why       for 1m; its last message asks"
+has "its state names the CLI" "$(block 'Made-up codex title')" "state     codex, idle 1m"
+has "PRs it does not read are ?, not 0" "$(block 'Made-up codex title')" "PRs ? (codex's links are not read)"
+has "its tokens in the window" "$(block 'Made-up codex title')" "cost      2 calls, 160k tokens; context 39k now of 258k"
+has "and its turns" "$(block 'Made-up codex title')" "calls that write ?; turns 1; messages from you 1"
+has "the PRs it links are not read" "$(block 'Made-up codex title')" "PRs       ? (not read from codex)"
+has "a session with no token data gets no verdict that needs tokens" "$(block 'cxnotok1')" \
+  "ACTIVE   codex · beta · cxnotok1"
+has "it says why" "$(block 'cxnotok1')" "codex recorded no tokens for it"
+has "and prints ? for what it lacks" "$(block 'cxnotok1')" "cost      no token data; context ? now"
+has "the table has ? for its tokens and calls" "$(printf '%s\n' "$OUT" | grep '^codex · beta · cxnotok1')" "ACTIVE               ?       ?       ?       ?       ?        ?"
+hasnt "an ended Codex session needs --all" "$OUT" "cxended1"
+CLIS="claude codex" cx --all
+has "with --all it is listed as ended" "$(block 'cxended1')" "state     codex, ended 2h00m ago"
+CLIS="claude codex" cx --format digest
+has "the digest's tokens are per CLI" "$OUT" "claude 7.1M tokens, codex 160k+? tokens;"
+CLIS="claude codex" cx --format markdown
+has "markdown: the cost per CLI" "$OUT" "- Cost: claude: "
+has "markdown: ? in the table" "$OUT" "| codex · beta · cxnotok1 | **ACTIVE** | \`?\` | \`?\` | \`?\` | \`?\` | \`?\` | \`?\` |"
+CLIS="claude codex" cx --format digest --show-json
+has "Discord: tokens per CLI in the summary" "$OUT" "codex **160k**+?"
+CLIS="codex" cx
+is "BOARD_CLIS without claude: only Codex's sessions" "$(printf '%s\n' "$OUT" | sed -n 1p | sed 's/.*last 24h   //')" "2 session(s)"
+CLIS="claude antigravity" cx
+has "a CLI with no adapter is a note" "$OUT" "no adapter for antigravity"
 
 echo "team-report: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

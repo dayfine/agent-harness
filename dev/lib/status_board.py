@@ -195,7 +195,8 @@ def gather(opts, now):
             continue    # opened by --quota-alert: the window's line below says where it stands now
         board["needs"].append({"age": since(now, item.get("time")), "tag": "ask", "key": item.get("key", ""),
                                "project": item.get("project") or "-", "text": item.get("text", "")})
-    board["quota"] = quota_windows(now)
+    board["others"] = other_clis()
+    board["quota"] = plan_windows(now, board["unchecked"])
     for window in board["quota"]:
         if window["state"] in ("fast", "runaway", "critical"):
             board["needs"].append({"age": window["age"], "tag": "quota", "key": "", "project": "plan",
@@ -256,13 +257,20 @@ def gather(opts, now):
 
     board["window"] = int_setting("BOARD_SESSION_WINDOW_MIN", 15)
     board["budget"] = int_setting("BOARD_CONTEXT_BUDGET", 150000)
-    try:
-        transcripts, sessions_dir = session_dirs()
-        board["sessions"], board["registry"] = running_sessions(transcripts, sessions_dir, board["window"] * 60, now)
-        board["sessions_skipped"] = "no transcripts directory and no session registry"
-    except Exception as error:  # the formats are not documented: a surprise there must not take the board down
-        board["sessions"], board["registry"] = None, False
-        board["sessions_skipped"] = "could not read the session files: %s" % type(error).__name__
+    if not reads_claude():
+        board["sessions"], board["registry"], board["sessions_skipped"] = None, False, "BOARD_CLIS leaves it out"
+    else:
+        try:
+            transcripts, sessions_dir = session_dirs()
+            board["sessions"], board["registry"] = running_sessions(transcripts, sessions_dir, board["window"] * 60, now)
+            board["sessions_skipped"] = "no transcripts directory and no session registry"
+        except Exception as error:  # the formats are not documented: a surprise there must not take the board down
+            board["sessions"], board["registry"] = None, False
+            board["sessions_skipped"] = "could not read the session files: %s" % type(error).__name__
+    board["other_sessions"] = []
+    if board["others"]:
+        rows = adapter_rows(now, board["window"] * 60, board["unchecked"])
+        board["other_sessions"] = nest_rows(cli_labels(label_rows(rows, {})))
 
     if not opts.digest:
         for project in live:
@@ -276,24 +284,58 @@ def gather(opts, now):
     return board
 
 
-def session_counts(board):
-    """(main sessions, subagents, over budget, stale)."""
-    sessions = board["sessions"] or []
+def session_counts(board, sessions=None):
+    """(main sessions, subagents, over budget, stale) of Claude's sessions, or of the rows given."""
+    sessions = (board["sessions"] or []) if sessions is None else sessions
     subs = [sub for row in sessions for sub in row["subs"]]
-    over = sum(1 for row in sessions + subs if row["context"] is not None and row["context"] > board["budget"])
+    over = sum(1 for row in sessions + subs
+               if row["context"] is not None and row["context"] > row.get("budget", board["budget"]))
     return len(sessions), len(subs), over, sum(1 for row in sessions if row["stale"])
+
+
+def cli_counts(board):
+    """The sessions lines with other CLIs: one per CLI that BOARD_CLIS lists."""
+    parts = []
+    if reads_claude():
+        if board["sessions"] is None:
+            parts.append("claude skipped (%s)" % board["sessions_skipped"])
+        elif not board["sessions"]:
+            parts.append("claude none alive, none written in the last %d min" % board["window"])
+        else:
+            mains, subs, over, stale = session_counts(board)
+            parts.append("claude %d main (alive%s or written in the last %d min), %d sub%s%s"
+                         % (mains, "" if board["registry"] else ": no registry", board["window"], subs,
+                            ", %d OVER %dk" % (over, board["budget"] // 1000) if over else "",
+                            ", %d STALE" % stale if stale else ""))
+    for cli in board["others"]:
+        rows = [row for row in board["other_sessions"] if row["cli"] == cli]
+        if not rows:
+            parts.append("%s none written in the last %d min" % (cli, board["window"]))
+            continue
+        mains, subs, over, stale = session_counts(board, rows)
+        parts.append("%s %d (written in the last %d min), %d sub%s%s"
+                     % (cli, mains, board["window"], subs,
+                        ", %d OVER %dk" % (over, context_budget(cli) // 1000) if over else "",
+                        ", %d STALE" % stale if stale else ""))
+    return parts
 
 
 def context_cells(row, budget):
     if row["context"] is None:
         return cell("?", 5, True) + "     "
-    return cell("%dk" % round(row["context"] / 1000.0), 5, True) + (" OVER" if row["context"] > budget else "     ")
+    over = row["context"] > row.get("budget", budget)
+    return cell("%dk" % round(row["context"] / 1000.0), 5, True) + (" OVER" if over else "     ")
 
 
 def status_cell(row):
     if not row["status"]:
-        return "-"
+        return "?" if row.get("cli") else "-"
     return row["status"] + (" STALE" if row["stale"] else " " + age(row["status_age"]))
+
+
+def newest_write(row):
+    """The age of a session's or one of its subagents' latest write: the order of the rows."""
+    return min([a for a in [row["age"]] + [sub["age"] for sub in row["subs"]] if a is not None] or [float("inf")])
 
 
 def screen(board, opts, now):
@@ -333,7 +375,12 @@ def screen(board, opts, now):
         for launch in sorted(board["launches"], key=lambda l: -(l["age"] or 0)):
             add("    %s  %s %s %s %s" % (cell(age(launch["age"]), 6, True), cell(launch["project"], 20),
                                          cell(launch["resource"], 16), cell(launch["target"], 30), launch["kind"]))
-    if board["sessions"] is None:
+    rows = board["sessions"] or []
+    if board["others"]:
+        rows = sorted(rows + board["other_sessions"], key=newest_write)
+        for part in cli_counts(board):
+            add("  sessions: " + part)
+    elif board["sessions"] is None:
         add("  sessions: skipped (%s)" % board["sessions_skipped"], "dim")
     elif not board["sessions"]:
         add("  sessions: none alive, none written in the last %d min" % board["window"])
@@ -343,11 +390,12 @@ def screen(board, opts, now):
             % (mains, "" if board["registry"] else ": no registry", board["window"], subs,
                ", %d OVER %dk" % (over, board["budget"] // 1000) if over else "",
                ", %d STALE" % stale if stale else ""))
+    if rows:
         add("      CTX         AGE  %s NAME, then project, branch and PR" % cell("STATUS", 11), "dim")
-        for row in board["sessions"]:
+        for row in rows:
             add("    %s %s  %s %s" % (context_cells(row, board["budget"]), cell(age(row["age"]), 6, True),
                                       cell(status_cell(row), 11), row.get("label") or row["title"]))
-            where = [row["project"], row["branch"], "main(bg)" if row["kind"] == "bg" else "main",
+            where = [row["project"], row["branch"], row.get("cli") or ("main(bg)" if row["kind"] == "bg" else "main"),
                      "PR#%d" % row["pr"] if row["pr"] else "", "agents:%d" % row["pending"] if row["pending"] else "",
                      "was %s" % row["was"][:8] if row["was"] else "",
                      "also pid %s" % ",".join(str(pid) for pid in row["also_pids"]) if row["also_pids"] else ""]
@@ -440,6 +488,13 @@ def digest(board, now):
         mains, subs, over, stale = session_counts(board)
         sessions = "%d session(s), %d subagent(s)%s%s" % (mains, subs, ", %d over budget" % over if over else "",
                                                           ", %d stale" % stale if stale else "")
+    if board["others"]:
+        parts = ["claude " + sessions] if reads_claude() else []
+        for cli in board["others"]:
+            mains, subs, over, stale = session_counts(board, [row for row in board["other_sessions"] if row["cli"] == cli])
+            parts.append("%s %d session(s), %d subagent(s)%s%s" % (cli, mains, subs, ", %d over budget" % over if over else "",
+                                                                    ", %d stale" % stale if stale else ""))
+        sessions = "; ".join(parts)
     projects = [p for p in board["projects"] if not p["missing"]]
     dated = [p for p in projects if p["handoff_days"] is not None]
     oldest = max(dated, key=lambda p: p["handoff_days"]) if dated else None
@@ -476,7 +531,7 @@ def quota_alert(now):
     window is pushed once (a runaway at most once a day)."""
     notify = os.environ.get("STATUS_BOARD_NOTIFY") or ""
     states = ("critical", "runaway") + (("fast",) if setting("BOARD_QUOTA_ALERT_FAST", "0") == "1" else ())
-    for window in quota_windows(now):
+    for window in plan_windows(now):
         if window["state"] not in states:
             continue
         if not os.path.isfile(notify):
@@ -486,7 +541,7 @@ def quota_alert(now):
                  for word, key in (("out", "out"), ("resets", "resets")) if window[key] is not None]
         text = "; ".join(part for part in (quota_brief(window, now), ", ".join(quota_paces(window)), ", ".join(times))
                          if part)
-        key = "quota-%s-%d-%s" % (window["name"], round(window["resets"] / 60.0) * 60, window["state"])
+        key = "quota-%s-%d-%s" % (window.get("key", window["name"]), round(window["resets"] / 60.0) * 60, window["state"])
         if window["state"] == "runaway":
             key += time.strftime("-%Y%m%d", time.localtime(now))
         code, out, err = run(["sh", notify, "send", "--kind", "needs-you", "--project", "quota", "--key", key, text],
