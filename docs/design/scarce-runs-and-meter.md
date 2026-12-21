@@ -270,6 +270,10 @@ whoever produced them, so work done from any CLI shows with no adapter.
 Sessions are attached to a lane by their working folder when an adapter can
 see them; a lane with output and no visible session says so. The ledger's
 `session` column becomes `agent`, written as `<cli>:<id>`.
+Built: the team report's lane table (`dev/lib/lanes.py`) reads commits,
+pull requests and ledger launches per worktree of each project in
+`BOARD_PROJECTS`; milestones stay per project, and the `agent` column is not
+yet written.
 
 **Unattended runs go through a launcher.** The lanes rule allows one
 unattended run per plan. `lane-run.sh --cli NAME --task FILE` is the only

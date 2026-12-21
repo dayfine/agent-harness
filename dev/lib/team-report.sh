@@ -17,16 +17,19 @@
 #                 (SESSION, VERDICT, TOKENS, CALLS, CTX, PRS OPENED, PRS MERGED, COMMITS,
 #                 MILESTONES; a "!" after CTX is a context over BOARD_CONTEXT_BUDGET; a label
 #                 too long for its column goes on to a second line; the verdict is coloured on
-#                 a terminal unless NO_COLOR is set), then a block per session.
-#                 markdown: the same table as a markdown table (labels never cut; a context
+#                 a terminal unless NO_COLOR is set), then the lane table (below) when
+#                 BOARD_PROJECTS lists a project, then a block per session.
+#                 markdown: the same tables as markdown tables (labels never cut; a context
 #                 over the budget in bold), then the blocks (for a file).
-#                 digest: one line (date, sessions, tokens, each quota window's state). It is
-#                 the plain text of the message that --send posts.
+#                 digest: one line (date, sessions, tokens, the lanes' totals, each quota
+#                 window's state). It is the plain text of the message that --send posts.
 #                 The header of text and markdown has the board's QUOTA line for each plan
 #                 window with a reading (status-board.sh says how to read it): how much is
 #                 used, the pace, and when it runs out; then the verdicts, the cost, the
 #                 largest waste (with its share of the window's tokens), "context: N of M
-#                 sessions over <budget>k", and the milestone lines (below).
+#                 sessions over <budget>k", the milestone lines (below), and the lanes line:
+#                 what the lanes with work delivered together and how many have no known
+#                 session.
 #     --send      also post the digest:
 #                   notify.sh send --kind info --project team --key team-report-<date>-<am|pm> \
 #                     --discord-json FILE -
@@ -62,6 +65,30 @@
 # token data: token counts of different vendors are never added together. The context line
 # names each CLI's budget (BOARD_CONTEXT_BUDGET_<CLI>). The QUOTA lines are one per plan.
 #
+# Lanes (dev/lib/lanes.py): what each worktree delivered in the window, whoever worked in it,
+# from git, GitHub and the run ledger, so that work done from any agent CLI, or from none, shows
+# with no adapter. A lane is one worktree of a project that BOARD_PROJECTS lists ("git worktree
+# list --porcelain" in it; with the list empty there are no lanes, not even this repo's). A lane
+# is shown when it has work in the window:
+#   commits   on its branch (a detached worktree: its HEAD), dated in the window, that the
+#             remote's default branch does not hold (origin/HEAD, else origin/main or
+#             origin/master); merges left out
+#   PRs       opened and merged in the window whose head is its branch, in the repository of the
+#             project's origin remote (one gh call per project, cached as the PRs are; a fork's
+#             PR from a branch of the same name is not counted); "?" with --no-gh or no GitHub
+#             remote, with a note
+#   runs      scarce-run trials in the window (passed/all) of the ledger's launches whose cwd is
+#             inside the worktree (the deepest one when worktrees nest); "-" with no ledger
+#   sessions  the listed sessions of any CLI that worked in it, as "<cli>:<label>" without the
+#             project; "-" when no known session did (a CLI with no adapter, a session that
+#             ended: --all lists those)
+# Text: a row per lane (LANE: the folder name, with the project in front unless the name starts
+# with it; BRANCH; COMMITS; PRS OPENED; PRS MERGED; RUNS; SESSIONS), the main worktree first;
+# sessions that do not fit their column are counted there and named on the lines below. A
+# session's own row and block are as before. The totals (the header, digest and Discord
+# summary) come from the lanes alone and count each thing once: a commit two lanes' branches
+# hold, a PR, a launch. A session in no lane (a scratch folder) is listed as before.
+#
 # A session's label (dev/lib/agent_sessions.py, "session names"): the label that
 # REPORT_NAMES_FILE gives its id (lines "SESSION-ID-PREFIX<TAB>LABEL"), else the latest
 # "Name: ..." line the human typed in it, else its title; with its project in front, and the
@@ -72,7 +99,7 @@
 #   the summary     title "Team report · <weekday date> · last <N>h"; the QUOTA lines with the
 #                   percentage and the state in bold, then the verdict counts; fields Sessions,
 #                   Calls, Tokens, Waste (the tokens of wakes that changed nothing and their
-#                   share, or none); the context line and the milestone lines.
+#                   share, or none); the context line, the milestone lines and the lanes line.
 #                   Red when a quota window is critical or a session is stale, spinning or
 #                   idle-burn; amber when a window is fast or a session waits on the human or
 #                   has no output; else green.
@@ -86,6 +113,10 @@
 #                   and Needs you when there is one.
 #   the last one    the quiet sessions by label, in grey; and the sessions that did not fit,
 #                   the least urgent, by label and verdict, with their count in its title.
+#   lanes           after them, when a lane has work: "Lanes · N with work", a line per lane
+#                   (label, branch, commits, PRs opened and merged, runs, its sessions or "no
+#                   known session"), in grey, at most 1,200 characters ("and N more in the
+#                   full report"). Its room is kept first: the sessions get what is left.
 #
 # One block per session:
 #   state     kind, status and its age, up-time, the projects and branches it worked in
@@ -194,8 +225,9 @@
 #
 # The registry and transcript formats are not a documented interface and may change: a field
 # that is missing costs a line of the report, never the report.
-# The program is dev/lib/team_report.py; dev/lib/agent-sessions.sh reads the config and
-# dev/lib/agent_sessions.py is the session reader shared with the board. Needs python3.
+# The program is dev/lib/team_report.py; dev/lib/agent-sessions.sh reads the config,
+# dev/lib/agent_sessions.py is the session reader shared with the board, and dev/lib/lanes.py
+# finds the lanes and what they delivered. Needs python3.
 # git and gh are optional: what needs a missing one is left out, with a note.
 # Exit codes: 0 whenever the report was written, also with notes; 4 usage error; 1 no python3
 # or no agent-sessions.sh.
