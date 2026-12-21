@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before writing or changing an agent definition or a brief for a dispatched agent.
 harness: template
 ---
 

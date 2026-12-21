@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before adding or moving project documentation, status files or notes.
 harness: reusable
 ---
 

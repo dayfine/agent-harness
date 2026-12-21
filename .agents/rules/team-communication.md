@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before messaging another agent session or the human, writing a handoff, or reporting status.
 harness: reusable
 ---
 

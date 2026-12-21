@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before owning work that runs for hours across CI, merges or waits, and before polling anything in a loop.
 harness: reusable
 ---
 
