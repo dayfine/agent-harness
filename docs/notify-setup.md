@@ -65,7 +65,9 @@ Commands below are run from the repo root.
    your name and choose Copy User ID.
 
 5. **Optional: let Claude Code sessions notify.** A session that waits for a
-   permission or sits idle at its prompt fires a `Notification` hook.
+   permission or an answer in a dialog fires a `Notification` hook (an idle
+   prompt fires one too, but pushing those is noise: leave `idle_prompt` and
+   `agent_needs_input` out of the matcher).
    `notify.sh hook` turns it into a `needs-you` message and, on the session's
    next activity, resolves it. Add to the `hooks` object of
    `.claude/settings.json` in a project, or of `~/.claude/settings.json` for
@@ -73,7 +75,7 @@ Commands below are run from the repo root.
    `$CLAUDE_PROJECT_DIR/dev/lib`):
 
    ```json
-   "Notification": [{ "matcher": "permission_prompt|idle_prompt|elicitation_dialog|agent_needs_input",
+   "Notification": [{ "matcher": "permission_prompt|elicitation_dialog",
      "hooks": [{ "type": "command", "async": true,
                  "command": "sh \"$CLAUDE_PROJECT_DIR/dev/lib/notify.sh\" hook" }] }],
    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true,
