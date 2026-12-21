@@ -56,6 +56,8 @@ A refusal exits 3 and prints the rule and the fix. Do what it says.
 | G3 | **parked**: the target is stopped again and has used its re-plans (`SCARCE_REPLAN_LIMIT`, 1) | the human |
 | G4 | the target's latest probe or baseline launch has a trial with no graded number | `amend` |
 | G5 | a launch on the same target or the same resource is not closed | waiting, or `close` when it is dead |
+| G6 | only with `SCARCE_BRIEF_DIR` set: a probe or verification on a target that no checked ramp-up brief covers; baseline and recording runs are allowed | a checked brief (`ramp-up-brief.md`) |
+| G7 | **untrusted tier**: a cheaper tier's result on the target stands at `pass` and the scarce verifier then failed the target `SCARCE_TIER_FAILS` (2) times in a row; a probe or verification is refused, baseline and recording runs are allowed | the tier reproducing the failure (`tier --result fail`), or the human |
 
 A pass resets the streak, not the re-plan count. That count resets only on
 acceptance (`SCARCE_ACCEPT_PASSES`, 3 passes in a row) or when the human
@@ -66,6 +68,28 @@ That is a report, never a refusal.
 
 Every threshold is a starting value. Tune it in `dev/scarce-run.conf` from
 what the ledger shows, not in the middle of a streak.
+
+## When a cheaper tier disagrees
+
+Record what a cheaper tier (a simulator, a replay, a unit test) says about a case:
+
+```sh
+sh dev/lib/scarce-run.sh tier --target <target> --tier <name> --result pass|fail --case "<the case>"
+```
+
+`tier` is never refused. When a tier stands at `pass` and the scarce verifier
+then fails the target twice in a row (aborted trials are skipped, a scarce
+pass resets the count), G7 marks the tier **untrusted** for that target and
+for every target the same checked brief covers: it cannot judge the next
+change. In the source project a simulator passed a case nine times in ten
+while the device passed it once in ten, and changes were tuned against both.
+
+- **Spend the scarce runs on the tier.** Baseline and recording runs stay
+  allowed: build a regression case from a recording until the tier fails as
+  the scarce verifier does, then record `--result fail`. That clears it.
+- **One more pass of the tier does not clear it,** nor does `unpark`. Only the
+  human trusts a tier by hand: `SCARCE_RUN_HUMAN=1 sh dev/lib/scarce-run.sh
+  tier --target T --tier NAME --trust --note "..."`.
 
 ## Stopped: write a re-plan
 
@@ -111,12 +135,13 @@ To set it up, copy `dev/scarce-run.conf.example` to `dev/scarce-run.conf`, list
 the raw commands in `SCARCE_RAW_PATTERNS`, and register `dev/lib/scarce-run-hook.sh`
 as a PreToolUse hook on the Bash tool (its header has the snippet). A project
 script that cannot wrap its command in `run` calls `open`, `trial` and `close`.
+To turn G6 on, set `SCARCE_BRIEF_DIR` to the briefs folder (`dev/briefs`), and list in `SCARCE_BRIEF_EXEMPT` the kinds of target that need no brief.
 
 ## What a reviewer can check
 
 - **S1.** No agent definition, brief, skill or script starts the raw command outside `scarce-run.sh`.
 - **S2.** Every probe in the ledger has a question, a prediction, a change and a graded number.
 - **S3.** Each re-plan note names a different approach, not a parameter value.
-- **S4.** No `unpark` and no `SCARCE_RUN_HUMAN=1` came from an agent without the human's request.
+- **S4.** No `unpark`, no `tier --trust` and no `SCARCE_RUN_HUMAN=1` came from an agent without the human's request.
 - **S5.** The ledger is outside every worktree, and nothing rewrites or deletes its lines.
 - **S6.** No agent polls a running launch or reads a whole log.

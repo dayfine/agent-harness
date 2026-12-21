@@ -24,6 +24,7 @@ SCARCE_REPLAN_LIMIT=1   # re-plans a target may use before its next stop parks i
 SCARCE_ACCEPT_PASSES=3  # passes in a row that accept a target
 SCARCE_RATE_WINDOW=10   # trials in the pass-rate window
 SCARCE_RATE_FLOOR=80    # percent; an accepted target under it is reported as reopened
+SCARCE_TIER_FAILS=2     # scarce fails in a row, after a cheaper tier passed, that mark the tier untrusted (G7)
 SCARCE_RUN_TIMEOUT=0    # seconds before `run` stops the command; 0 is no limit
 
 # Optional: the command that turns a finished launch into trials. It runs
@@ -49,4 +50,16 @@ SCARCE_RUN_TIMEOUT=0    # seconds before `run` stops the command; 0 is no limit
 SCARCE_RAW_PATTERNS='
 # ^(\./)?tools/bench-run( |$)
 # ^make +device-test( |$)
+'
+
+# Ramp-up briefs (.agents/rules/ramp-up-brief.md). Setting the folder turns
+# gate rule G6 on: a probe or verification run needs a checked brief that
+# covers its target (dev/lib/brief-check.sh). A relative path starts at the
+# worktree's top folder, so a brief counts in the worktree that holds it.
+#SCARCE_BRIEF_DIR=dev/briefs
+
+# Targets of an already known kind, which need no brief: one extended regex
+# (grep -E) per line, matched against the target name.
+SCARCE_BRIEF_EXEMPT='
+# ^checkpoint-[0-9]+$
 '

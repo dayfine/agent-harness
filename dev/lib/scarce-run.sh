@@ -21,6 +21,10 @@
 #   scarce-run.sh replan --target T --approach split|cheaper-tier|hand-demo|other
 #                        --note TEXT
 #   scarce-run.sh unpark --target T --note TEXT          needs SCARCE_RUN_HUMAN=1
+#   scarce-run.sh tier   --target T --tier NAME --result pass|fail [--case TEXT]
+#                        [--note TEXT]
+#   scarce-run.sh tier   --target T --tier NAME --trust --note TEXT
+#                                                        needs SCARCE_RUN_HUMAN=1
 #   scarce-run.sh status [--target T]
 #   K is probe, baseline, verification or recording. -h or --help prints this.
 #
@@ -42,6 +46,9 @@
 #   replan  records a different approach (--note of 20 characters or more) and
 #           clears a streak stop. Refused once the re-plans are used up.
 #   unpark  is the human's decision.
+#   tier    records what a cheaper tier (a simulator, a replay, a unit test)
+#           said about a case of the target. It is never refused. --trust is
+#           the human's decision to trust an untrusted tier again.
 #
 # The gate refuses a launch (exit 3) and names the rule and the fix:
 #   G1  a probe needs --question, --prediction and --change
@@ -54,6 +61,18 @@
 #       graded number. Cleared by amend.
 #   G5  a launch on the same target or the same resource is not closed.
 #       Cleared by close.
+#   G6  only with SCARCE_BRIEF_DIR set: a probe or verification launch on a
+#       target that no checked ramp-up brief covers (brief-check.sh covers)
+#       and no SCARCE_BRIEF_EXEMPT pattern matches. Baseline and recording
+#       launches are allowed. Cleared by a checked brief.
+#   G7  untrusted tier: a cheaper tier's result on the target stands at pass
+#       (tier --result pass) and the scarce verifier has since failed the
+#       target SCARCE_TIER_FAILS times in a row (aborted trials are skipped; a
+#       scarce pass resets the count, one more tier pass does not). A probe or
+#       verification launch is refused on that target and, when a checked
+#       brief covers it, on every target that brief covers. Baseline and
+#       recording launches are allowed. Cleared by tier --result fail (the
+#       tier now reproduces the failure) or by the human's tier --trust.
 # Reported, never refused: accepted (SCARCE_ACCEPT_PASSES passes in a row at
 # some point) and reopened (accepted, SCARCE_RATE_WINDOW trials on record, and
 # a pass rate over the last window under SCARCE_RATE_FLOOR percent).
@@ -66,7 +85,7 @@
 #                        outside every worktree: all worktrees share the device.
 #   SCARCE_LOG_DIR       default: logs/ beside the ledger
 #   SCARCE_STREAK_LIMIT  3     SCARCE_REPLAN_LIMIT  1    SCARCE_ACCEPT_PASSES  3
-#   SCARCE_RATE_WINDOW   10    SCARCE_RATE_FLOOR    80
+#   SCARCE_RATE_WINDOW   10    SCARCE_RATE_FLOOR    80   SCARCE_TIER_FAILS     2
 #   SCARCE_RUN_TIMEOUT   seconds after which run stops CMD; default 0, no limit
 #   SCARCE_RESULT_CMD    optional; run after CMD exits, with SCARCE_RUN_ID,
 #                        SCARCE_TARGETS, SCARCE_STARTED_EPOCH, SCARCE_ENDED_EPOCH,
@@ -77,11 +96,17 @@
 #                        CMD's exit code: 0 pass, 126 or 127 aborted, anything
 #                        else fail at step `exit` (`timeout` at the time limit).
 #   SCARCE_RAW_PATTERNS  read by scarce-run-hook.sh
+#   SCARCE_BRIEF_DIR     the folder of ramp-up briefs; setting it turns G6 on.
+#                        A relative path starts at the worktree's top folder.
+#   SCARCE_BRIEF_EXEMPT  one extended regex (grep -E) per line: targets of an
+#                        already known kind, which need no brief
 #
 # Ledger: tab-separated, a header line, then one event per line, append-only:
 #   time event id resource target kind result at measure cwd session question prediction change note
-# Events: open, trial, close, replan, park, unpark, amend. Tabs and newlines in
-# a text value become spaces, and a text value is cut at 500 characters.
+# Events: open, trial, close, replan, park, unpark, amend, tier. A tier line
+# has the tier's name in kind, pass, fail or trust in result, and the case in
+# note. Tabs and newlines in a text value become spaces, and a text value is
+# cut at 500 characters.
 #
 # Exit: 0 every trial passed (or the command did its job), 10 a trial failed,
 # 1 no trial failed but one was aborted, or the ledger could not be written,
@@ -126,7 +151,7 @@ _opts() {
   allowed=$1
   shift
   O_target=; O_kind=; O_resource=default; O_question=; O_prediction=; O_change=; O_measure=
-  O_result=; O_at=; O_note=; O_approach=; O_exit=
+  O_result=; O_at=; O_note=; O_approach=; O_exit=; O_tier=; O_case=; O_trust=
   ARGN=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -137,6 +162,12 @@ _opts() {
     esac
     name=${1#--}
     case " $allowed " in *" $name "*) ;; *) _die "unknown option: $1" ;; esac
+    if [ "$name" = trust ]; then # the one option with no value
+      O_trust=1
+      shift
+      ARGN=$((ARGN + 1))
+      continue
+    fi
     [ $# -ge 2 ] || _die "$1 needs a value"
     if [ "$name" = target ]; then
       _word "$2" --target
@@ -189,15 +220,20 @@ _load_conf() {
   SCARCE_ACCEPT_PASSES=${SCARCE_ACCEPT_PASSES:-3}
   SCARCE_RATE_WINDOW=${SCARCE_RATE_WINDOW:-10}
   SCARCE_RATE_FLOOR=${SCARCE_RATE_FLOOR:-80}
+  SCARCE_TIER_FAILS=${SCARCE_TIER_FAILS:-2}
   SCARCE_RUN_TIMEOUT=${SCARCE_RUN_TIMEOUT:-0}
   SCARCE_RESULT_CMD=${SCARCE_RESULT_CMD:-}
+  SCARCE_BRIEF_DIR=${SCARCE_BRIEF_DIR:-}
+  SCARCE_BRIEF_EXEMPT=${SCARCE_BRIEF_EXEMPT:-}
+  case "$SCARCE_BRIEF_DIR" in '' | /*) ;; *) SCARCE_BRIEF_DIR=$SCARCE_REPO_ROOT/$SCARCE_BRIEF_DIR ;; esac
   for v in "$SCARCE_STREAK_LIMIT" "$SCARCE_REPLAN_LIMIT" "$SCARCE_ACCEPT_PASSES" \
-    "$SCARCE_RATE_WINDOW" "$SCARCE_RATE_FLOOR" "$SCARCE_RUN_TIMEOUT"; do
+    "$SCARCE_RATE_WINDOW" "$SCARCE_RATE_FLOOR" "$SCARCE_RUN_TIMEOUT" "$SCARCE_TIER_FAILS"; do
     case "$v" in '' | *[!0-9]*) _die "config: limits are whole numbers, got '$v'" ;; esac
   done
   [ "$SCARCE_STREAK_LIMIT" -ge 1 ] && [ "$SCARCE_ACCEPT_PASSES" -ge 1 ] && [ "$SCARCE_RATE_WINDOW" -ge 1 ] \
-    || _die "config: SCARCE_STREAK_LIMIT, SCARCE_ACCEPT_PASSES and SCARCE_RATE_WINDOW must be 1 or more"
-  export SCARCE_STREAK_LIMIT SCARCE_REPLAN_LIMIT SCARCE_ACCEPT_PASSES SCARCE_RATE_WINDOW SCARCE_RATE_FLOOR
+    && [ "$SCARCE_TIER_FAILS" -ge 1 ] \
+    || _die "config: SCARCE_STREAK_LIMIT, SCARCE_ACCEPT_PASSES, SCARCE_RATE_WINDOW and SCARCE_TIER_FAILS must be 1 or more"
+  export SCARCE_STREAK_LIMIT SCARCE_REPLAN_LIMIT SCARCE_ACCEPT_PASSES SCARCE_RATE_WINDOW SCARCE_RATE_FLOOR SCARCE_TIER_FAILS
 }
 
 # The header is linked into place, so two first writers cannot both add it.
@@ -302,11 +338,33 @@ function fix(t) {
   return ""
 }
 function refuse(rule, text) { print "refused [" rule "] " text; refused = 1 }
+# G7. A tier is tk_n[i] on target tk_t[i]: tpass is whether its result stands
+# at pass, tfails the scarce fails in a row on that target since it has.
+function tier_trial(t, passed,   i) {
+  for (i = 1; i <= ntk; i++) if (tk_t[i] == t) tfails[t, tk_n[i]] = passed ? 0 : tfails[t, tk_n[i]] + 1
+}
+function distrusted(i) { return tpass[tk_t[i], tk_n[i]] && tfails[tk_t[i], tk_n[i]] >= TFAILS }
+function same_class(a, b) {
+  return a == b || ((a in brief) && (b in brief) && brief[a] == brief[b] && brief[a] != "(exempt)")
+}
+function untrusted(t,   i, m) { # the untrusted tiers that reach t: ut[1..m]
+  m = 0
+  for (i = 1; i <= ntk; i++) if (distrusted(i) && same_class(tk_t[i], t)) ut[++m] = i
+  return m
+}
+function tier_why(i,   u, note) {
+  u = tk_t[i]; note = tnote[u, tk_n[i]]
+  return "tier " tk_n[i] " is UNTRUSTED: it passed " u (note == "" ? "" : " (" note ")") ", and the scarce verifier then failed " u " " tfails[u, tk_n[i]] " times in a row"
+}
+function tier_fix(i) {
+  return "reproduce the failure in tier " tk_n[i] " (a regression case built from a recording), then " SELF " tier --target " tk_t[i] " --tier " tk_n[i] " --result fail --case \"<the case>\""
+}
 function target_line(t,   line, f) {
   line = "target " t ": " (d_state == "open" ? "open" : toupper(d_state)) " (" summary() ")"
   if (d_acc && d_state == "open") line = line ", accepted" (d_reo ? ", reopened" : "")
   f = fix(t)
   if (f != "") line = line ". Next: " f
+  if (untrusted(t) > 0) line = line ". Tier " tk_n[ut[1]] " UNTRUSTED [G7]: baseline and recording runs only; " tier_fix(ut[1])
   return line
 }
 BEGIN {
@@ -316,7 +374,10 @@ BEGIN {
   NOW = ENVIRON["S_NOW"] + 0
   LIMIT = ENVIRON["SCARCE_STREAK_LIMIT"] + 0; RLIMIT = ENVIRON["SCARCE_REPLAN_LIMIT"] + 0
   ACCEPT = ENVIRON["SCARCE_ACCEPT_PASSES"] + 0; WINDOW = ENVIRON["SCARCE_RATE_WINDOW"] + 0
-  FLOOR = ENVIRON["SCARCE_RATE_FLOOR"] + 0
+  FLOOR = ENVIRON["SCARCE_RATE_FLOOR"] + 0; TFAILS = ENVIRON["SCARCE_TIER_FAILS"] + 0
+  BRIEF_ON = (ENVIRON["S_BRIEF_ON"] != ""); BRIEF = "sh dev/lib/brief-check.sh"
+  nb = split(ENVIRON["S_BRIEFS"], bline, "\n")
+  for (i = 1; i <= nb; i++) if (split(bline[i], bf, "\t") >= 2) brief[bf[1]] = bf[2]
 }
 $1 == "time" || NF < 5 { next }
 { ev = $2; id = $3; tg = $5 }
@@ -329,10 +390,10 @@ ev == "close" { closed[id] = 1; next }
 ev == "trial" {
   see(tg)
   if ($7 == "pass") {
-    wres[tg, ++wn[tg]] = 1; streak[tg] = 0; sat[tg] = ""
+    wres[tg, ++wn[tg]] = 1; streak[tg] = 0; sat[tg] = ""; tier_trial(tg, 1)
     if (++passrun[tg] >= ACCEPT) { accepted[tg] = 1; replans[tg] = 0 }
   } else if ($7 == "fail") {
-    wres[tg, ++wn[tg]] = 0; passrun[tg] = 0
+    wres[tg, ++wn[tg]] = 0; passrun[tg] = 0; tier_trial(tg, 0)
     if (streak[tg] > 0 && sat[tg] == $8) streak[tg]++
     else { streak[tg] = 1; sat[tg] = $8 }
   } else next
@@ -346,6 +407,16 @@ ev == "amend" { see(tg); if ($9 != "") amended[tg, id] = 1; next }
 ev == "replan" { see(tg); streak[tg] = 0; sat[tg] = ""; replans[tg]++; next }
 ev == "park" { see(tg); parked[tg] = 1; next }
 ev == "unpark" { see(tg); parked[tg] = 0; streak[tg] = 0; sat[tg] = ""; replans[tg] = 0; next }
+ev == "tier" { # $6 the tier, $7 pass, fail or trust. A pass on a tier that stands at pass keeps the count.
+  see(tg)
+  if (!((tg, $6) in tpass)) { tk_t[++ntk] = tg; tk_n[ntk] = $6; tpass[tg, $6] = 0 }
+  if ($7 != "pass") tpass[tg, $6] = 0
+  else {
+    if (!tpass[tg, $6]) { tpass[tg, $6] = 1; tfails[tg, $6] = 0; tnote[tg, $6] = "" }
+    if ($15 != "") tnote[tg, $6] = $15
+  }
+  next
+}
 END {
   n = split(WANT, want, " ")
   if (MODE == "gate") {
@@ -361,6 +432,11 @@ END {
       if (d_state == "parked") refuse("G3", t " is PARKED (" summary() "). Fix: " fix(t))
       else if (d_state == "stopped") refuse("G2", t " is STOPPED (" summary() "). Fix: " fix(t))
       if (d_need != "") refuse("G4", t ": launch " d_need " has a trial with no graded number. Fix: " SELF " amend " d_need " --target " t " --measure N")
+      if (BRIEF_ON && (KIND == "probe" || KIND == "verification") && !(t in brief))
+        refuse("G6", t " is covered by no checked ramp-up brief, and a " KIND " run on a new kind of target needs one. Fix: " BRIEF " new <class> --targets \"" t "\" --resource " RES ", fill it in and set status: checked once " BRIEF " check passes; for one more target of a known kind, add it to that brief. Baseline and recording runs are allowed meanwhile (.agents/rules/ramp-up-brief.md)")
+      m = (KIND == "probe" || KIND == "verification") ? untrusted(t) : 0
+      for (j = 1; j <= m; j++)
+        refuse("G7", t ": " tier_why(ut[j]) (tk_t[ut[j]] == t ? "" : " (the same class, " brief[t] ")") ", so a " KIND " run would test a change that this tier cannot judge. Fix: " tier_fix(ut[j]) ". Baseline and recording runs are allowed meanwhile, and they feed the tier. One more pass of the tier does not clear it; only a human trusts it by hand: SCARCE_RUN_HUMAN=1 " SELF " tier --target " tk_t[ut[j]] " --tier " tk_n[ut[j]] " --trust --note \"...\"")
     }
     for (i = 1; i <= nl; i++) {
       id = launch[i]
@@ -398,14 +474,18 @@ END {
   }
   if (n == 0) { n = nt; for (i = 1; i <= nt; i++) want[i] = tname[i] }
   fmt = "%-24s %-8s %-20s %-9s %-16s %-9s %-9s %s\n"
-  printf fmt, "target", "state", "streak", "re-plans", "rate (last " WINDOW ")", "accepted", "reopened", "next"
+  printf fmt, "target", "state", "streak", "re-plans", "rate (last " WINDOW ")", "accepted", "reopened", (BRIEF_ON ? sprintf("%-16s ", "brief") : "") "next"
   for (i = 1; i <= n; i++) {
     t = want[i]; derive(t)
     printf fmt, t, d_state, d_s "/" LIMIT (d_s > 0 ? " at " step(d_at) : ""), d_r "/" RLIMIT, \
       (d_wt > 0 ? int(d_wp * 100 / d_wt) "% (" d_wp "/" d_wt ")" : "-"), (d_acc ? "yes" : "no"), (d_reo ? "yes" : "no"), \
-      (d_state == "parked" ? "unpark (human)" : d_state == "stopped" ? "replan" : d_need != "" ? "amend " d_need : "-")
+      (BRIEF_ON ? sprintf("%-16s ", (t in brief) ? brief[t] : "none") : "") \
+      (d_state == "parked" ? "unpark (human)" : d_state == "stopped" ? "replan" : d_need != "" ? "amend " d_need : \
+        untrusted(t) > 0 ? "baseline or recording only (tier " tk_n[ut[1]] " untrusted)" : "-")
+    for (j = untrusted(t); j >= 1; j--) told[ut[j]] = 1
   }
   if (n == 0) print "(no target on record)"
+  for (i = 1; i <= ntk; i++) if (i in told) print tier_why(i) ". Clear: " tier_fix(i)
   for (i = 1; i <= nl; i++) {
     id = launch[i]
     if (!(id in closed)) print "open launch " id ": resource " lres[id] ", targets " ltargets[id] ", age " age(opened[id])
@@ -413,10 +493,40 @@ END {
 }
 '
 
+# G6: "target<TAB>class" for each target that a checked brief covers, and
+# "target<TAB>(exempt)" for each one that a SCARCE_BRIEF_EXEMPT pattern matches.
+_briefs() { # targets
+  [ -n "$SCARCE_BRIEF_DIR" ] && [ -n "$1" ] || return 0
+  all=$1
+  set --
+  while IFS= read -r pattern; do
+    case "$pattern" in '' | '#'*) continue ;; esac
+    set -- "$@" -e "$pattern"
+  done << EOF
+$(printf '%s\n' "$SCARCE_BRIEF_EXEMPT" | sed 's/^[[:space:]]*//')
+EOF
+  need=
+  for t in $all; do
+    if [ $# -gt 0 ] && printf '%s\n' "$t" | grep -E -q "$@"; then
+      printf '%s\t(exempt)\n' "$t"
+    else
+      need="$need $t"
+    fi
+  done
+  # shellcheck disable=SC2086
+  [ -z "$need" ] || sh "$(dirname "$0")/brief-check.sh" covers --dir "$SCARCE_BRIEF_DIR" $need 2>/dev/null | cut -f 1,2
+}
+
 _state() { # mode, targets
+  briefs=
+  tiered=$(awk -F '\t' '$2 == "tier" && !s[$5]++ { printf "%s ", $5 }' "$(_src)") # G7 asks for their class
+  case "$1" in
+    gate | status) briefs=$(_briefs "${2:-$(awk -F '\t' 'NR > 1 && $5 != "" && !s[$5]++ { printf "%s ", $5 }' "$(_src)")} $tiered") ;;
+    targets) [ -z "$tiered" ] || briefs=$(_briefs "$2 $tiered") ;;
+  esac
   S_MODE=$1 S_TARGETS=$2 S_KIND=$O_kind S_RESOURCE=$O_resource S_QUESTION=$O_question \
     S_PREDICTION=$O_prediction S_CHANGE=$O_change S_SELF=$SELF S_RULE=$RULE S_NOW=$(date +%s) \
-    awk "$STATE_AWK" "$(_src)"
+    S_BRIEF_ON=$SCARCE_BRIEF_DIR S_BRIEFS=$briefs awk "$STATE_AWK" "$(_src)"
 }
 
 # One launch: found, kind, targets, closed, trials, trials not passed.
@@ -758,6 +868,30 @@ _cmd_unpark() {
   _state targets "$O_target"
 }
 
+_cmd_tier() {
+  _opts "target tier result case note trust" "$@"
+  _one_target tier
+  _word "$O_tier" --tier
+  O_note=$(_clean "$O_note")
+  if [ -n "$O_trust" ]; then
+    [ -z "$O_result$O_case" ] || _die "--trust takes --note only, not --result or --case"
+    if [ "${SCARCE_RUN_HUMAN:-}" != 1 ]; then
+      echo "refused: trusting a tier by hand is the human's decision (SCARCE_RUN_HUMAN=1). An agent clears it by reproducing the failure in the tier: $SELF tier --target $O_target --tier $O_tier --result fail ($RULE)" >&2
+      exit "$REFUSED_RC"
+    fi
+    [ -n "$O_note" ] || _die "tier --trust needs --note"
+    O_result=trust
+  else
+    case "$O_result" in pass | fail) ;; *) _die "--result must be pass or fail" ;; esac
+    [ -z "$O_case" ] || O_note=$(_clean "case: $O_case${O_note:+; $O_note}")
+  fi
+  _load_conf
+  _ensure_ledger
+  _append tier "" "" "$O_target" "$O_tier" "$O_result" "" "" "" "" "" "" "" "$O_note"
+  echo "tier recorded: $O_tier $O_result on $O_target"
+  _state targets "$O_target"
+}
+
 _cmd_status() {
   _opts "target" "$@"
   _load_conf
@@ -776,7 +910,8 @@ case "$cmd" in
   amend) _cmd_amend "$@" ;;
   replan) _cmd_replan "$@" ;;
   unpark) _cmd_unpark "$@" ;;
+  tier) _cmd_tier "$@" ;;
   status) _cmd_status "$@" ;;
   -h | --help | help) _help ;;
-  *) _die "usage: scarce-run.sh run|check|open|trial|close|amend|replan|unpark|status ... (--help for all of it)" ;;
+  *) _die "usage: scarce-run.sh run|check|open|trial|close|amend|replan|unpark|tier|status ... (--help for all of it)" ;;
 esac
