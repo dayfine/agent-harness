@@ -132,3 +132,31 @@ no path outside the scratch repo, no account detail.
 | 6 fails | hooks are per project: the sync script writes `.agents/hooks.json` |
 | 7 shows no hooks in headless runs | an unattended `agy` run is covered by `lane-run.sh` and the resource's own check only; say so in `lanes.md` |
 | 9 shows tokens | a reader for the board and the report, beside the Codex one; without tokens, activity only |
+
+## Results (Antigravity 1.6.1, 2026-12-21)
+
+All nine steps were run in headless mode (`agy --mode auto -p=...`) in a scratch
+repository, so no step needed a person. Interactive mode was not run.
+
+| Step | Seen | Verdict |
+|---|---|---|
+| 1. Rules | `AGENTS.md` and the rule with `trigger: always_on` were in context; the rule with no `trigger:` was not. A rule with `trigger: model_decision` and a `description` is listed by its description and path, and was read when the description applied. | Needs `trigger:` lines (done: every rule file has one). |
+| 2. Hook input | All six events fire. Every event has `conversationId`, `cwd`, `modelName`, `transcriptPath`, `workspacePaths`. `run_command` keeps its command line in `toolCall.args.CommandLine`; `read_file` its file in `toolCall.args.Path`. | Needs adapter (done: `--cli agy`). |
+| 3. Deny | JSON form: the call was stopped and the agent quoted the reason. Exit 3 with the reason on stderr: the command ran. | Needs adapter (done: `scarce-run-hook.sh --cli agy`). |
+| 4. Inject | The `PreInvocation` system message reached the agent; with a mark file per conversation it is given once. | Works (`session-notices.sh hook --cli agy`). |
+| 5. Notices by pull | Shown once, then nothing. | Works as is. |
+| 6. Global hooks file | `~/.gemini/config/hooks.json` is loaded in every project. | Works: one install binds every project and branch. |
+| 7. Headless | Hooks fire and the deny holds under `-p`; exit code 0. | Works. |
+| 8. Gate refusal text | Exit 3; the agent quoted the text and proposed `scarce-run.sh run`. | Works as is. |
+| 9. Transcript | One JSON line per step; model calls carry `model`, `input_tokens` (cached ones not included), `cache_read_tokens`, `output_tokens`, `created_at`. No working folder on any line. | Adapter built (`agent_sessions_agy.py`); the folder is taken from file paths in tool calls. |
+
+Also seen: `agy usage` prints each plan window as a tab-separated line (models,
+window, percent remaining, reset time), which the adapter keeps as the plan's
+quota history.
+
+Hook file nesting, as used: tool events take `[{"matcher": M, "hooks": [H]}]`,
+the other events take `[H]`, where `H` is `{"type": "command", "command": C,
+"timeout": N}`; each top-level key of the file is a name for one group.
+
+Not checked: interactive mode, a hook's own working directory and environment,
+and whether a hook over its timeout lets the call through.
