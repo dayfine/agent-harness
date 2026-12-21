@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before starting, planning or diagnosing any run on a scarce device (console, bench, paid or serial hardware), and when the gate refuses a run.
 harness: reusable
 ---
 

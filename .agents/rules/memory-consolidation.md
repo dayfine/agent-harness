@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before curating, merging or pruning the memory or notes store.
 harness: reusable
 ---
 

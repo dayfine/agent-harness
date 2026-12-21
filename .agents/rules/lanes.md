@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before handing work to another agent CLI or starting an unattended run on another plan.
 harness: reusable
 ---
 

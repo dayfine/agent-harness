@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read when a target is parked or blocked and you must choose what to work on next.
 harness: reusable
 ---
 

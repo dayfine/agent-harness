@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before dispatching a subagent or background agent, and when one has gone quiet or returned nothing.
 harness: reusable
 ---
 

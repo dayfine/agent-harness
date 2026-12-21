@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before creating, switching or removing a git worktree, and when files change that you did not edit.
 harness: template
 ---
 

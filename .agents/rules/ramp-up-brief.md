@@ -1,4 +1,6 @@
 ---
+trigger: model_decision
+description: Read before the first run on a scarce device for a new kind of problem, and when a gate refusal names a brief.
 harness: reusable
 ---
 
