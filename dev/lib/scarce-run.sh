@@ -26,6 +26,8 @@
 #   scarce-run.sh tier   --target T --tier NAME --trust --note TEXT
 #                                                        needs SCARCE_RUN_HUMAN=1
 #   scarce-run.sh status [--target T]
+#   scarce-run.sh verify [--resource R] [--command NAME]
+#   scarce-run.sh shims  --dir DIR
 #   K is probe, baseline, verification or recording. -h or --help prints this.
 #
 # A launch is one command an agent starts; it may produce several trials (runs
@@ -49,6 +51,25 @@
 #   tier    records what a cheaper tier (a simulator, a replay, a unit test)
 #           said about a case of the target. It is never refused. --trust is
 #           the human's decision to trust an untrusted tier again.
+#   verify  is the check at the resource, for any agent CLI: exit 0 only when
+#           SCARCE_RUN_ID (which run gives the command it starts) names a
+#           launch in the ledger that is open and on resource R, or with
+#           SCARCE_RUN_HUMAN=1. Otherwise it prints the refusal and the fix
+#           and exits 3. It prints nothing when it allows. A project's runner
+#           calls it before it touches the resource; --command names the
+#           command in the refusal. It trusts the environment, so it stops
+#           mistakes and skipped rules, not a forged launch id.
+#   shims   writes DIR/NAME for each SCARCE_GUARD_COMMANDS line: a small sh
+#           script that calls verify for the line's resource and, when
+#           allowed, runs the real NAME, the first one on PATH that is not a
+#           shim. Put DIR first on PATH. Run it again after a change to the
+#           list: it rewrites its own shims, removes the ones no longer
+#           listed, and never overwrites a file in DIR that it did not write
+#           (exit 1 when it left one).
+#
+# A launch runs its command as a session leader when python3 is there (else
+# with job control), so the time limit or a signal stops everything the
+# command started: TERM to its process group, KILL 5 s later.
 #
 # The gate refuses a launch (exit 3) and names the rule and the fix:
 #   G1  a probe needs --question, --prediction and --change
@@ -100,6 +121,18 @@
 #                        A relative path starts at the worktree's top folder.
 #   SCARCE_BRIEF_EXEMPT  one extended regex (grep -E) per line: targets of an
 #                        already known kind, which need no brief
+#   SCARCE_KEYS          the gate holds the key: one line per key,
+#                          RESOURCE VARIABLE COMMAND...
+#                        For a run on RESOURCE, COMMAND (run by sh, in the
+#                        launch's folder) prints the key and run puts it in
+#                        VARIABLE for the launched command only: not for the
+#                        result command, never in the ledger, the log or the
+#                        verdict. When COMMAND fails or prints nothing, the
+#                        command is not started and the trial is aborted.
+#                        open / trial / close cannot hand out a key.
+#   SCARCE_GUARD_COMMANDS  for shims: one line per command, NAME RESOURCE
+#                        Blank lines and lines that start with # are skipped
+#                        in both lists.
 #
 # Ledger: tab-separated, a header line, then one event per line, append-only:
 #   time event id resource target kind result at measure cwd session question prediction change note
@@ -110,7 +143,7 @@
 #
 # Exit: 0 every trial passed (or the command did its job), 10 a trial failed,
 # 1 no trial failed but one was aborted, or the ledger could not be written,
-# 3 refused, 4 usage.
+# 3 refused, 4 usage. A shim exits 127 when no real command is on PATH.
 set -eu
 
 SELF="sh dev/lib/scarce-run.sh"
@@ -122,6 +155,9 @@ TAB=$(printf '\t')
 HEADER=$(printf 'time\tevent\tid\tresource\ttarget\tkind\tresult\tat\tmeasure\tcwd\tsession\tquestion\tprediction\tchange\tnote')
 LOCKED=
 CHILD=
+GROUP=
+KEYS_N=0
+NO_KEY=
 SIG=
 TIMED_OUT=
 NOTE=
@@ -151,7 +187,7 @@ _opts() {
   allowed=$1
   shift
   O_target=; O_kind=; O_resource=default; O_question=; O_prediction=; O_change=; O_measure=
-  O_result=; O_at=; O_note=; O_approach=; O_exit=; O_tier=; O_case=; O_trust=
+  O_result=; O_at=; O_note=; O_approach=; O_exit=; O_tier=; O_case=; O_trust=; O_command=; O_dir=
   ARGN=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -225,6 +261,8 @@ _load_conf() {
   SCARCE_RESULT_CMD=${SCARCE_RESULT_CMD:-}
   SCARCE_BRIEF_DIR=${SCARCE_BRIEF_DIR:-}
   SCARCE_BRIEF_EXEMPT=${SCARCE_BRIEF_EXEMPT:-}
+  SCARCE_KEYS=${SCARCE_KEYS:-}
+  SCARCE_GUARD_COMMANDS=${SCARCE_GUARD_COMMANDS:-}
   case "$SCARCE_BRIEF_DIR" in '' | /*) ;; *) SCARCE_BRIEF_DIR=$SCARCE_REPO_ROOT/$SCARCE_BRIEF_DIR ;; esac
   for v in "$SCARCE_STREAK_LIMIT" "$SCARCE_REPLAN_LIMIT" "$SCARCE_ACCEPT_PASSES" \
     "$SCARCE_RATE_WINDOW" "$SCARCE_RATE_FLOOR" "$SCARCE_RUN_TIMEOUT" "$SCARCE_TIER_FAILS"; do
@@ -529,19 +567,19 @@ _state() { # mode, targets
     S_BRIEF_ON=$SCARCE_BRIEF_DIR S_BRIEFS=$briefs awk "$STATE_AWK" "$(_src)"
 }
 
-# One launch: found, kind, targets, closed, trials, trials not passed.
+# One launch: found, resource, kind, targets, closed, trials, trials not passed.
 LAUNCH_AWK='
 BEGIN { FS = "\t"; ID = ENVIRON["L_ID"] }
 $3 != ID { next }
-$2 == "open" { found = 1; kind = $6; targets = (targets == "" ? "" : targets " ") $5 }
+$2 == "open" { found = 1; kind = $6; resource = $4; targets = (targets == "" ? "" : targets " ") $5 }
 $2 == "trial" { trials++; if ($7 != "pass") bad++ }
 $2 == "close" { closed = 1 }
-END { print found + 0; print kind; print targets; print closed + 0; print trials + 0; print bad + 0 }
+END { print found + 0; print resource; print kind; print targets; print closed + 0; print trials + 0; print bad + 0 }
 '
 
-_launch() { # id: sets L_FOUND L_KIND L_TARGETS L_CLOSED L_TRIALS L_BAD
+_launch() { # id: sets L_FOUND L_KIND L_TARGETS L_CLOSED L_TRIALS L_BAD L_RESOURCE
   {
-    IFS= read -r L_FOUND; IFS= read -r L_KIND; IFS= read -r L_TARGETS
+    IFS= read -r L_FOUND; IFS= read -r L_RESOURCE; IFS= read -r L_KIND; IFS= read -r L_TARGETS
     IFS= read -r L_CLOSED; IFS= read -r L_TRIALS; IFS= read -r L_BAD
   } << EOF
 $(L_ID=$1 awk "$LAUNCH_AWK" "$(_src)")
@@ -661,23 +699,123 @@ _gate_and_open() {
   _unlock
 }
 
+# The command's own process group: stop it all. `kill -s SIG -- -GROUP` is the
+# one spelling that every sh takes for a group.
+_group_alive() { [ "${1:-0}" -gt 1 ] 2>/dev/null && kill -s 0 -- "-$1" 2>/dev/null; }
+
 _stop_child() {
   [ -n "$CHILD" ] || return 0
-  kill -- "-$CHILD" 2>/dev/null || kill "$CHILD" 2>/dev/null || true
+  if _group_alive "$GROUP"; then
+    kill -s TERM -- "-$GROUP" 2>/dev/null || true
+  else
+    kill -s TERM "$CHILD" 2>/dev/null || true
+  fi
 }
 
-# Run CMD with its output in $LOG and wait for it. Sets RC. With job control
-# the command gets its own process group, so the time limit or a signal stops
-# everything it started; without it (no terminal, some shells) only the
-# command itself.
+# After the command itself has been waited for: what it started and left in
+# its group gets 5 s more, then KILL.
+_reap_group() {
+  _group_alive "$GROUP" || return 0
+  i=0
+  while _group_alive "$GROUP" && [ "$i" -lt 5 ]; do i=$((i + 1)); sleep 1; done
+  ! _group_alive "$GROUP" || kill -s KILL -- "-$GROUP" 2>/dev/null || true
+}
+
+# SCARCE_KEYS: fetch the keys of resource $1 into _SCARCE_KEY_<n>, which is
+# not exported, and their names into _SCARCE_VAR_<n>. Sets KEYS_N. On a
+# failure sets NOTE and returns 1. No value is printed or logged.
+_fetch_keys() {
+  KEYS_N=0
+  [ -n "$SCARCE_KEYS" ] || return 0
+  while read -r k_res k_var k_cmd; do
+    case "$k_res" in '' | '#'*) continue ;; esac
+    [ "$k_res" = "$1" ] || continue
+    k_rc=0
+    k_val=$(sh -c "$k_cmd" 2> /dev/null < /dev/null) || k_rc=$?
+    if [ "$k_rc" -ne 0 ] || [ -z "$k_val" ]; then
+      k_val=
+      NOTE="the key $k_var for resource $1 could not be had (its command exited $k_rc or printed nothing); the command was not started"
+      return 1
+    fi
+    KEYS_N=$((KEYS_N + 1))
+    eval "_SCARCE_KEY_$KEYS_N=\$k_val; _SCARCE_VAR_$KEYS_N=\$k_var"
+    k_val=
+  done << KEYS
+$SCARCE_KEYS
+KEYS
+}
+
+# Before a launch opens: every SCARCE_KEYS line is RESOURCE VARIABLE COMMAND.
+_check_keys() {
+  [ -n "$SCARCE_KEYS" ] || return 0
+  while read -r k_res k_var k_cmd; do
+    case "$k_res" in '' | '#'*) continue ;; esac
+    case "$k_var" in
+      '' | [0-9]* | *[!A-Za-z0-9_]*) _die "config: SCARCE_KEYS: '$k_var' is not a variable name (line: RESOURCE VARIABLE COMMAND)" ;;
+    esac
+    [ -n "$k_cmd" ] || _die "config: SCARCE_KEYS: $k_var has no command (line: RESOURCE VARIABLE COMMAND)"
+  done << KEYS
+$SCARCE_KEYS
+KEYS
+}
+
+# In the launched command's subshell only: export the keys.
+_export_keys() {
+  k=1
+  while [ "$k" -le "$KEYS_N" ]; do
+    eval "k_var=\$_SCARCE_VAR_$k"
+    eval "$k_var=\$_SCARCE_KEY_$k"
+    export "${k_var?}"
+    k=$((k + 1))
+  done
+}
+
+_forget_keys() {
+  k=1
+  while [ "$k" -le "$KEYS_N" ]; do
+    unset "_SCARCE_KEY_$k"
+    k=$((k + 1))
+  done
+}
+
+# Starts its arguments as a session leader, so that their group is their pid,
+# also after they have ended and left others behind in it.
+SETSID_PY='
+import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except OSError as e:
+    sys.stderr.write("scarce-run: cannot start %s: %s\n" % (sys.argv[1], e.strerror))
+    sys.exit(127 if e.errno == 2 else 126)
+'
+
+# Run CMD with its output in $LOG and wait for it. Sets RC. The command gets
+# a process group of its own, so the time limit or a signal stops everything
+# it started. Started as a session leader it has one in every shell. Job
+# control (set -m), the fallback without python3, gives none in some shells
+# when there is no terminal (dash), and then only the command itself is
+# stopped.
 _watch() {
   trap 'SIG=2; _stop_child' INT
   trap 'SIG=15; _stop_child' TERM
   trap 'SIG=1; _stop_child' HUP
-  set -m 2>/dev/null || true
-  "$@" >> "$LOG" 2>&1 < /dev/null &
-  CHILD=$!
-  set +m 2>/dev/null || true
+  if command -v python3 > /dev/null 2>&1; then
+    (_export_keys && exec python3 -c "$SETSID_PY" "$@") >> "$LOG" 2>&1 < /dev/null &
+    CHILD=$!
+    GROUP=$CHILD
+  else
+    set -m 2>/dev/null || true
+    (_export_keys && exec "$@") >> "$LOG" 2>&1 < /dev/null &
+    CHILD=$!
+    set +m 2>/dev/null || true
+    GROUP=$(ps -o pgid= -p "$CHILD" 2>/dev/null | tr -d ' ') || GROUP=
+    [ "$GROUP" = "$CHILD" ] || GROUP=
+  fi
+  _forget_keys
   waited=0
   while [ "$SCARCE_RUN_TIMEOUT" -gt 0 ] && [ -z "$SIG" ] && kill -0 "$CHILD" 2>/dev/null; do
     waited=$((waited + 1))
@@ -699,6 +837,7 @@ _watch() {
     trap - INT TERM HUP
   fi
   set -e
+  [ -z "$SIG$TIMED_OUT" ] || _reap_group
   [ -z "$TIMED_OUT" ] || RC=124
   CHILD=
 }
@@ -710,6 +849,7 @@ _cmd_run() {
   _launch_opts
   _load_conf
   mkdir -p "$SCARCE_LOG_DIR" 2>/dev/null || _die "cannot create the log folder $SCARCE_LOG_DIR" 1
+  _check_keys
   _gate_and_open
   LOG=$SCARCE_LOG_DIR/$ID.log
   {
@@ -722,13 +862,20 @@ _cmd_run() {
   SCARCE_LOG=$LOG
   SCARCE_STARTED_EPOCH=$(date +%s)
   export SCARCE_RUN_ID SCARCE_TARGETS SCARCE_LOG SCARCE_STARTED_EPOCH
-  _watch "$@"
+  if _fetch_keys "$O_resource"; then
+    [ "$KEYS_N" -eq 0 ] || echo "=== keys given: $KEYS_N (SCARCE_KEYS)" >> "$LOG"
+    _watch "$@"
+  else
+    echo "=== not started: $NOTE" >> "$LOG"
+    NO_KEY=1
+    RC=126
+  fi
   SCARCE_ENDED_EPOCH=$(date +%s)
   SCARCE_EXIT=$RC
   export SCARCE_ENDED_EPOCH SCARCE_EXIT
   echo "=== exit $RC" >> "$LOG"
   raw=
-  if [ -n "$SCARCE_RESULT_CMD" ]; then
+  if [ -n "$SCARCE_RESULT_CMD" ] && [ -z "$NO_KEY" ]; then
     raw=$(sh -c "$SCARCE_RESULT_CMD" 2>> "$LOG" < /dev/null) || echo "=== result command exited $?" >> "$LOG"
   fi
   printf '%s\n' "$raw" | _record "$O_measure"
@@ -898,6 +1045,128 @@ _cmd_status() {
   _state status "$O_target"
 }
 
+# The check at the resource. Prints nothing when it allows.
+_cmd_verify() {
+  _opts "resource command" "$@"
+  _word "$O_resource" --resource
+  [ "${SCARCE_RUN_HUMAN:-}" != 1 ] || exit 0
+  _load_conf
+  id=${SCARCE_RUN_ID:-}
+  L_FOUND=0
+  case "$id" in '' | *[[:space:]]*) ;; *) _launch "$id" ;; esac
+  if [ -z "$id" ]; then
+    why="SCARCE_RUN_ID is not set: this is not inside a launch"
+  elif [ "$L_FOUND" != 1 ]; then
+    why="SCARCE_RUN_ID=$id names no launch in the ledger $SCARCE_LEDGER"
+  elif [ "$L_CLOSED" != 0 ]; then
+    why="launch $id is closed"
+  elif [ "$L_RESOURCE" != "$O_resource" ]; then
+    why="launch $id is on resource $L_RESOURCE, not $O_resource"
+  else
+    exit 0
+  fi
+  echo "scarce-run: refused [verify] ${O_command:-this command} uses resource $O_resource, and $why. Fix: start it through the gate: $SELF run --target <target> --kind <kind> --resource $O_resource -- ${O_command:-<command>} ... ($RULE)" >&2
+  exit "$REFUSED_RC"
+}
+
+SHIM_MARK="# scarce-run shim, written by scarce-run.sh shims: run that again to rewrite it, do not edit"
+
+_is_shim() { [ -f "$1" ] && sed -n '2{p;q;}' "$1" 2>/dev/null | grep -q -x -F "$SHIM_MARK"; }
+
+# The shim for command $1 on resource $2. SHIM_DIR, SHIM_ROOT and SHIM_SR are
+# absolute and hold no single quote.
+_shim() {
+  cat << SHIM
+#!/bin/sh
+$SHIM_MARK
+# $1 runs only inside a scarce-run launch on resource $2 (.agents/rules/scarce-runs.md).
+# PATH without this folder, so that nothing verify runs comes back here.
+rest=
+set -f
+IFS=:
+for d in \$PATH; do
+  case "\$d" in '' | '$SHIM_DIR') continue ;; esac
+  [ "\$(cd "\$d" 2>/dev/null && pwd -P)" != '$SHIM_DIR' ] || continue
+  rest=\${rest:+\$rest:}\$d
+done
+unset IFS
+(PATH=\$rest && cd '$SHIM_ROOT' && exec sh '$SHIM_SR' verify --resource '$2' --command '$1') || exit
+# The real $1: the first on that PATH that is not a shim (builtins only here).
+real=
+IFS=:
+for d in \$rest; do
+  [ -f "\$d/$1" ] && [ -x "\$d/$1" ] || continue
+  line2=
+  { read -r _ && read -r line2; } < "\$d/$1" 2>/dev/null || true
+  [ "\$line2" != '$SHIM_MARK' ] || continue
+  real=\$d/$1
+  break
+done
+unset IFS
+set +f
+[ -n "\$real" ] || { echo "scarce-run shim: no $1 on PATH besides the shims" >&2; exit 127; }
+exec "\$real" "\$@"
+SHIM
+}
+
+# Each SCARCE_GUARD_COMMANDS line, "NAME<TAB>RESOURCE", after checking them all.
+_guard_lines() {
+  while read -r g_name g_res g_rest; do
+    case "$g_name" in '' | '#'*) continue ;; esac
+    case "$g_name" in
+      .* | *[!A-Za-z0-9._+-]*) _die "config: SCARCE_GUARD_COMMANDS: '$g_name' is not a command name (line: NAME RESOURCE)" ;;
+    esac
+    [ -n "$g_res" ] && [ -z "$g_rest" ] || _die "config: SCARCE_GUARD_COMMANDS: the line for $g_name is not NAME RESOURCE"
+    case "$g_res" in *"'"*) _die "config: SCARCE_GUARD_COMMANDS: a resource name with a quote: $g_res" ;; esac
+    printf '%s\t%s\n' "$g_name" "$g_res"
+  done << GUARD
+$SCARCE_GUARD_COMMANDS
+GUARD
+}
+
+_cmd_shims() {
+  _opts "dir" "$@"
+  [ -n "${O_dir:-}" ] || _die "shims needs --dir DIR"
+  _load_conf
+  lines=$(_guard_lines) || exit "$USAGE_RC"
+  mkdir -p "$O_dir" 2>/dev/null || _die "cannot create $O_dir" 1
+  SHIM_DIR=$(cd "$O_dir" && pwd -P)
+  SHIM_SR=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+  SHIM_ROOT=$(cd "$SCARCE_REPO_ROOT" && pwd -P)
+  case "$SHIM_DIR$SHIM_SR$SHIM_ROOT" in *"'"*) _die "a path with a single quote cannot go in a shim" ;; esac
+  left=0
+  names=" "
+  while IFS="$TAB" read -r g_name g_res; do
+    [ -n "$g_name" ] || continue
+    names="$names$g_name "
+    f=$SHIM_DIR/$g_name
+    if [ -e "$f" ] && ! _is_shim "$f"; then
+      echo "scarce-run: left $f as it is: it is not a shim that this script wrote" >&2
+      left=1
+      continue
+    fi
+    _shim "$g_name" "$g_res" > "$SHIM_DIR/.$g_name.$$.tmp" || _die "cannot write in $SHIM_DIR" 1
+    chmod 755 "$SHIM_DIR/.$g_name.$$.tmp"
+    mv -f "$SHIM_DIR/.$g_name.$$.tmp" "$f"
+    echo "shim: $f (resource $g_res)"
+  done << GUARD
+$lines
+GUARD
+  for f in "$SHIM_DIR"/*; do
+    case "$names" in *" ${f##*/} "*) continue ;; esac
+    if _is_shim "$f"; then
+      rm -f "$f"
+      echo "removed: $f (no longer in SCARCE_GUARD_COMMANDS)"
+    fi
+  done
+  if [ "$names" = " " ]; then
+    echo "scarce-run: SCARCE_GUARD_COMMANDS lists no command" >&2
+  else
+    echo "Put $SHIM_DIR first on PATH, for agents and for the human alike."
+  fi
+  exit "$left"
+}
+
 trap _unlock EXIT
 cmd=${1:-}
 [ $# -eq 0 ] || shift
@@ -912,6 +1181,8 @@ case "$cmd" in
   unpark) _cmd_unpark "$@" ;;
   tier) _cmd_tier "$@" ;;
   status) _cmd_status "$@" ;;
+  verify) _cmd_verify "$@" ;;
+  shims) _cmd_shims "$@" ;;
   -h | --help | help) _help ;;
-  *) _die "usage: scarce-run.sh run|check|open|trial|close|amend|replan|unpark|tier|status ... (--help for all of it)" ;;
+  *) _die "usage: scarce-run.sh run|check|open|trial|close|amend|replan|unpark|tier|status|verify|shims ... (--help for all of it)" ;;
 esac

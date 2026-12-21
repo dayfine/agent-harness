@@ -40,6 +40,13 @@ that nothing is left: `sh dev/lib/heavy-run.sh list`.
 - **Slowed by the machine?** Say so in your result instead of retrying: a
   timing failure under load is not evidence about the thing under test.
 
+## The watcher
+
+`sh dev/lib/machine-watch.sh` shows processor and memory per agent session,
+orphans, open heavy jobs and what is over a limit. A scheduler runs it with
+`--alert`: an orphan the launcher started is stopped and reported; any other
+finding is pushed to the human with the command that fixes it.
+
 ## Disk
 
 Keep scratch output in the session's scratch folder and remove what a task
