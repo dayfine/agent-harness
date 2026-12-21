@@ -41,7 +41,7 @@ echo "the brief" > "$T/task-brief.md"
 new() {
   S="$T/$1"; shift
   mkdir -p "$S"
-  ENVV="LANE_RUN_STATE=$S LANE_WAIT=0 LANE_STALL=0 LANE_TIMEOUT=0 $*"
+  ENVV="LANE_RUN_STATE=$S NOTICES_DIR=$S/notices LANE_WAIT=0 LANE_STALL=0 LANE_TIMEOUT=0 $*"
   N="$S/notified"
   export LANE_RUN_NOTIFY="sh $T/notify.sh $N"
 }
@@ -182,5 +182,15 @@ lr reap
 check "reap with nothing to do prints nothing" '[ "$RC" -eq 0 ] && [ ! -s "$S/out" ]'
 
 echo ""
+echo "lane-run: notices for the command"
+new notices
+lr run --cli codex --task "$T/task-brief.md" -- sh -c 'echo "notices=${LANE_RUN_NOTICES:-none}"'
+check "with no notice the variable is unset" 'grep -q "^notices=none$" "$S/out"'
+NOTICES_DIR="$S/notices" "$SH" "$(dirname "$LR")/session-notices.sh" post --project all "Queue runs go through the gate" > /dev/null
+lr run --cli codex --task "$T/task-brief.md" -- sh -c 'cat "$LANE_RUN_NOTICES"'
+check "a notice reaches the command as a file" 'grep -q "Queue runs go through the gate" "$S/out"'
+lr run --cli codex --task "$T/task-brief.md" -- sh -c 'echo "notices=${LANE_RUN_NOTICES:-none}"'
+check "and is not given to the same CLI and lane twice" 'grep -q "^notices=none$" "$S/out"'
+
 echo "lane-run: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -62,6 +62,28 @@ has "a session start gets them too" "$(hook s3 "$T/beta" SessionStart)" '"hookEv
 is "another event gets nothing" "$(hook s4 "$T/alpha" Stop)" ""
 is "bad input gets nothing" "$(printf 'not json' | sn hook)" ""
 has "outside a repo, the notices for all" "$(hook s5 "$T/plain" | context)" "Disk is over budget"
+OUT=$(printf '{"session_id": "s6", "cwd": "%s", "hook_event_name": "PostToolUse"}' "$T/plain" | CLAUDE_PROJECT_DIR="$T/alpha" NOTICES_NOW=$NOW "$SH" "$SN" hook | context)
+has "a session that moved outside its repo is still its project's" "$OUT" "Queue runs go through"
+
+echo "session-notices: show, for an agent of any CLI"
+OUT=$(cd "$T/alpha-side" && sn show --as lane-one)
+has "show prints the project's notices as plain lines" "$OUT" '- 2027-01-1'
+has "with their text" "$OUT" 'Queue runs go through the "gate" now'
+is "and nothing the second time for the same key" "$(cd "$T/alpha-side" && sn show --as lane-one)" ""
+has "another key gets them" "$(sn show --as lane-two --project alpha)" "Queue runs"
+sn show >/dev/null 2>&1 && RC=0 || RC=$?
+is "show without --as is a usage error" "$RC" 4
+
+echo "session-notices: the hook, Antigravity dialect"
+agy() { printf '{"conversationId": "%s", "cwd": "%s", "hookEventName": "%s", "workspacePaths": []}' "$1" "$2" "${3:-PreInvocation}" | sn hook --cli agy; }
+OUT=$(agy c1 "$T/alpha")
+has "notices go out as an injected system message" \
+  "$(printf '%s' "$OUT" | python3 -c 'import json, sys; print(json.load(sys.stdin)["injectSteps"][0]["systemMessage"]["systemMessage"])')" 'Queue runs go through the "gate" now'
+is "the same conversation then gets an empty object" "$(agy c1 "$T/alpha")" "{}"
+is "an event that cannot carry context gets an empty object" "$(agy c2 "$T/alpha" PostToolUse)" "{}"
+is "Claude Code input in this dialect gets an empty object" "$(hook c3 "$T/alpha" | sn hook --cli agy)" "{}"
+sn hook --cli other </dev/null >/dev/null 2>&1 && RC=0 || RC=$?
+is "an unknown --cli is a usage error" "$RC" 4
 
 echo "session-notices: later notices and age"
 NOW=$((NOW + 600))

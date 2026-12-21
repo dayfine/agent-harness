@@ -76,6 +76,14 @@ tool call, at no cost until there is one.
 - It never asks for an action outside the receiving session's own task, and
   is no substitute for the rule: the change to `AGENTS.md` or `.agents/rules/`
   lands first. A notice lasts seven days.
+- The hook speaks Claude Code's dialect, and Antigravity's
+  (`hook --cli agy`, from its documentation, not yet verified). An agent of a
+  CLI with no hook mode here (Codex today) relies on three things that work
+  for every CLI: the rule file it reads at its start; the
+  refusal text of the tool it calls, which must name the way in; and
+  `session-notices.sh show --as KEY`, which a launcher runs before it starts
+  an agent and puts in front of the prompt, and which any agent runs at the
+  start of a task and after a refusal it does not understand.
 - Do not use a message between sessions for this: it can be held or lost, and
   it reaches one session.
 
