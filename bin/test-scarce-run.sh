@@ -346,31 +346,35 @@ x=$(true); (exit 0); echo a | cat > /dev/null
 PROBE
 echo "  note: this shell runs the EXIT trap in subshells: $("$SH" "$D/trap-probe.sh" "$D/trap-probe.out")"
 check "six launches at once: one header, 18 whole lines" '[ "$(grep -c "^time$(printf "\t")" "$LEDGER")" -eq 1 ] && [ "$(events open)" -eq 6 ] && [ "$(events trial)" -eq 6 ] && [ "$(events close)" -eq 6 ] && fields_ok'
-# The launch that wins holds the resource until the other one has been
-# answered, so the result does not depend on how fast the machine is.
-cat > "$D/hold.sh" <<HOLD
+# Several rounds, each from a fresh ledger: losing the lock is a matter of timing.
+for round in 1 2 3 4 5 6 7 8; do
+  new "same$round"
+  # The launch that wins holds the resource until the other one has been
+  # answered, so the result does not depend on how fast the machine is.
+  cat > "$D/hold.sh" <<HOLD
 i=0
 while [ ! -e "$D/release" ] && [ "\$i" -lt 60 ]; do i=\$((i + 1)); sleep 1; done
 HOLD
-for i in 1 2; do
-  (
-    rc=0
-    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_LOCK_TRACE="$D/lock.trace" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
-    echo "$rc" > "$D/same.rc.$i"
-  ) &
+  for i in 1 2; do
+    (
+      rc=0
+      (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_LOCK_TRACE="$D/lock.trace" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
+      echo "$rc" > "$D/same.rc.$i"
+    ) &
+  done
+  i=0
+  while [ ! -e "$D/same.rc.1" ] && [ ! -e "$D/same.rc.2" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 1; done
+  : > "$D/release"
+  wait
+  SAME="$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")"
+  check "two launches at once on one resource, round $round: one runs, one is refused" '[ "$SAME" = "0 3 " ]'
+  if [ "$SAME" != "0 3 " ]; then
+    echo "    exit codes: $SAME"
+    for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
+    sed "s/^/    ledger: /" "$LEDGER"
+    sed "s/^/    lock: /" "$D/lock.trace"
+  fi
 done
-i=0
-while [ ! -e "$D/same.rc.1" ] && [ ! -e "$D/same.rc.2" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 1; done
-: > "$D/release"
-wait
-SAME="$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")"
-check "two launches at once on one resource: one runs, one is refused" '[ "$SAME" = "0 3 " ]'
-if [ "$SAME" != "0 3 " ]; then
-  echo "    exit codes: $SAME"
-  for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
-  sed "s/^/    ledger: /" "$LEDGER"
-  sed "s/^/    lock: /" "$D/lock.trace"
-fi
 
 echo "scarce-run: what the command started is stopped too"
 # The command leaves a child behind and waits on it; the child is listed for
