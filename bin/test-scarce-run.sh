@@ -327,15 +327,30 @@ for i in 1 2 3 4 5 6; do
 done
 wait
 check "six launches at once: one header, 18 whole lines" '[ "$(grep -c "^time$(printf "\t")" "$LEDGER")" -eq 1 ] && [ "$(events open)" -eq 6 ] && [ "$(events trial)" -eq 6 ] && [ "$(events close)" -eq 6 ] && fields_ok'
+# The launch that wins holds the resource until the other one has been
+# answered, so the result does not depend on how fast the machine is.
+cat > "$D/hold.sh" <<HOLD
+i=0
+while [ ! -e "$D/release" ] && [ "\$i" -lt 60 ]; do i=\$((i + 1)); sleep 1; done
+HOLD
 for i in 1 2; do
   (
     rc=0
-    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sleep 2) > "$D/same.$i" 2>&1 || rc=$?
+    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
     echo "$rc" > "$D/same.rc.$i"
   ) &
 done
+i=0
+while [ ! -e "$D/same.rc.1" ] && [ ! -e "$D/same.rc.2" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 1; done
+: > "$D/release"
 wait
-check "two launches at once on one resource: one runs, one is refused" '[ "$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")" = "0 3 " ]'
+SAME="$(cat "$D/same.rc.1" "$D/same.rc.2" | sort | tr "\n" " ")"
+check "two launches at once on one resource: one runs, one is refused" '[ "$SAME" = "0 3 " ]'
+if [ "$SAME" != "0 3 " ]; then
+  echo "    exit codes: $SAME"
+  for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
+  sed "s/^/    ledger: /" "$LEDGER"
+fi
 
 echo "scarce-run: G6 ramp-up brief"
 brief() { # class, globs [, status]: the template with every placeholder filled, in $D/briefs
