@@ -22,7 +22,7 @@
 #                 printed. With no such window nothing is sent or printed. notify.sh keeps the
 #                 item open, so each state of a window is pushed once, a runaway at most once
 #                 a day. Exit 0 either way.
-#                 RUNAWAY: the last hour's pace is BOARD_QUOTA_RUNAWAY_X (4) times the even
+#                 RUNAWAY: the pace of the last BOARD_QUOTA_RUNAWAY_HOURS (3) is BOARD_QUOTA_RUNAWAY_X (4) times the even
 #                 pace (100% over the window's length) or more, and the window is projected to
 #                 run out before its reset: use that has run away, not a week that merely ends
 #                 early (FAST).

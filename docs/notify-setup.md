@@ -101,8 +101,8 @@ Commands below are run from the repo root.
 
    For the plan's usage windows, have it also run `sh dev/lib/status-board.sh --quota-alert`
    every 10 minutes: one `needs-you` push when a window is critical, or runaway (its last
-   hour ran at `BOARD_QUOTA_RUNAWAY_X`, default 4, times the even pace and it will run out
-   before its reset; at most one a day), and nothing otherwise (it needs the quota log,
+   `BOARD_QUOTA_RUNAWAY_HOURS`, default 3, ran at `BOARD_QUOTA_RUNAWAY_X`, default 4, times
+   the even pace and it will run out before its reset; at most one a day), and nothing otherwise (it needs the quota log,
    `BOARD_QUOTA_LOG`). A window that is merely fast (set to run out a little early) is not
    pushed unless you set `BOARD_QUOTA_ALERT_FAST=1`.
 
