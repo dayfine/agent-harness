@@ -1,0 +1,202 @@
+#!/bin/sh
+# harness: reusable
+# team-report.sh -- the stand-up: for each agent session, its goal, what it has to show, what
+# it cost, and a verdict.
+#
+# status-board.sh shows where things stand now; this is the manager's report over a window
+# (.agents/rules/team-communication.md). It reads the agent CLI's own files, git and gh only:
+# no session is asked anything and no agent tokens are spent.
+#
+# Usage:
+#   team-report.sh [--hours N] [--format text|markdown|digest] [--send] [--show-json] [--all]
+#                  [--no-gh] [--config FILE]
+#   team-report.sh names [--hours N] [--config FILE]
+#   team-report.sh milestones --check [PROJECT] [--config FILE]
+#     --hours N   the window, back from now (default 24)
+#     --format    text (default; 100 columns): the header, one table with a row per session
+#                 (SESSION, VERDICT, TOKENS, CALLS, CTX, PRS OPENED, PRS MERGED, COMMITS,
+#                 MILESTONES; a "!" after CTX is a context over BOARD_CONTEXT_BUDGET; a label
+#                 too long for its column goes on to a second line; the verdict is coloured on
+#                 a terminal unless NO_COLOR is set), then a block per session.
+#                 markdown: the same table as a markdown table (labels never cut; a context
+#                 over the budget in bold), then the blocks (for a file).
+#                 digest: one line (date, sessions, tokens, each quota window's state). It is
+#                 the plain text of the message that --send posts.
+#                 The header of text and markdown has the board's QUOTA line for each plan
+#                 window with a reading (status-board.sh says how to read it): how much is
+#                 used, the pace, and when it runs out; then the verdicts, the cost, the
+#                 largest waste (with its share of the window's tokens), "context: N of M
+#                 sessions over <budget>k", and the milestone lines (below).
+#     --send      also post the digest:
+#                   notify.sh send --kind info --project team --key team-report-<date>-<am|pm> \
+#                     --discord-json FILE -
+#                 with the digest line on stdin, and print what notify.sh answered. FILE is
+#                 the Discord message (below); every other sink gets the line.
+#     --show-json with --format digest: print the Discord message as JSON and nothing else
+#                 (the digest line goes to stderr). Nothing is sent without --send.
+#     names       one line per session, tab-separated, for filling the names file:
+#                   id-prefix  label  source (file|typed|title)  project  goal's first 60 characters
+#     milestones --check [PROJECT]
+#                 run each project's milestone counter (below) by the rules of a counter and
+#                 print PASS or FAIL per rule, then each label's count per day over the last 7
+#                 days for a human's eye. Exit 0 when every rule passes, 1 when one fails.
+#     --all       also sessions that have ended but wrote within the window
+#     --no-gh     no GitHub calls: a linked PR is listed without its state
+#     --config    the board's config file (default
+#                 ${XDG_CONFIG_HOME:-~/.config}/agent-harness/board.conf, or STATUS_BOARD_CONF)
+#
+# Sessions: every entry of the live registry whose process is alive. With no registry, a
+# session whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes.
+#
+# A session's label (dev/lib/agent_sessions.py, "session names"): the label that
+# REPORT_NAMES_FILE gives its id (lines "SESSION-ID-PREFIX<TAB>LABEL"), else the latest
+# "Name: ..." line the human typed in it, else its title; with its project in front, and the
+# first 4 characters of its id when two sessions would read the same.
+#
+# The Discord message: embeds, because Discord renders no table in a message. Within Discord's
+# limits (10 embeds, 6,000 characters over all of them):
+#   the summary     title "Team report · <weekday date> · last <N>h"; the QUOTA lines with the
+#                   percentage and the state in bold, then the verdict counts; fields Sessions,
+#                   Calls, Tokens, Waste (the tokens of wakes that changed nothing and their
+#                   share, or none); the context line and the milestone lines.
+#                   Red when a quota window is critical or a session is stale, spinning or
+#                   idle-burn; amber when a window is fast or a session waits on the human or
+#                   has no output; else green.
+#   a session each  waiting on you, spinning, stale, idle-burn, no output, then on track,
+#                   active. Title: the label, a link to the session's Remote Control
+#                   page when it has one. Colour, from the verdict alone: red (stale,
+#                   spinning, idle-burn), amber (waiting on you, no output), green.
+#                   Description: the goal, else the recap, in 160 characters. Fields Verdict,
+#                   Tokens (volume and calls), Context (now, "!" when over the budget, and the
+#                   peak when it differs), PRs ("3 opened · 2 merged"), Commits, Milestones,
+#                   and Needs you when there is one.
+#   the last one    the quiet sessions by label, in grey; and the sessions that did not fit,
+#                   the least urgent, by label and verdict, with their count in its title.
+#
+# One block per session:
+#   state     kind, status and its age, up-time, the projects and branches it worked in
+#   goal      the latest "/goal ..." the human typed (or the goal check-in the CLI repeats);
+#             else the "Goal:" line of the human's first message in the window; else the
+#             latest "Goal:" line the session wrote itself; else "(not stated)" and the title
+#             A "Milestone: <label>" line (read as the Goal: line is) names the session's own
+#             milestone: it is shown first, and the verdict note says when it did not move.
+#   recap     the latest recap the CLI wrote for an absent user (from the transcript's last
+#             256 KB), else the first 200 characters of the last message that ended a turn
+#   needs you the sentence after "Needs you:" in that last message
+#   link      the session's Remote Control page, when its registry entry names one
+#             (bridgeSessionId): where the human answers it from a phone
+#   delivered in the window: the PRs it linked that were opened and that were merged in it
+#             (states by one gh call per repository, cached for BOARD_GH_CACHE_SEC seconds;
+#             "+N?" for PRs not checked); commits on the branches it worked on that the
+#             remote's default branch does not hold; its milestones (below), its own first
+#   activity  passed and failed scarce-run trials of its launches (dev/lib/scarce-run.sh's
+#             ledger, by session id, else by worktree); calls that write (below); turns;
+#             messages from the human; subagents written in the last
+#             BOARD_SESSION_WINDOW_MIN minutes and pending background agents
+#   cost      in the window, the session and its subagents: model calls and token volume
+#             (input side + output; the streamed copies of one call count once, with the
+#             largest usage; a cache read counts in full, so this is volume, not money);
+#             context now and at its peak; compactions; scheduled wakes
+#
+# Who a prompt is from: a user line is the human's only when it is not marked isMeta and is no
+# tool result, compaction summary, task notification, message from another session or text the
+# CLI injects. A scheduled wake is a prompt the CLI's scheduler sent (turnOrigin "scheduled",
+# a goal check-in, or on older versions an isMeta prompt that starts a turn). A wake "changed
+# nothing" when its turn made no call that writes and started no agent; it was "a look and a
+# short reply" when it also made at most one tool call and wrote under REPORT_SHORT_REPLY
+# characters.
+# A call that writes: a tool in REPORT_WRITE_TOOLS, or a shell command that matches
+# REPORT_CHANGE_COMMANDS (git commit/push/merge/rebase..., gh pr|issue create/merge/comment...).
+#
+# Verdict: the first rule that matches, with its reason.
+#   stale           status busy, and nothing written for over REPORT_STALE_MIN minutes
+#   idle-burn       at least REPORT_IDLE_WAKES scheduled wakes, and at least REPORT_IDLE_SHARE
+#                   percent of the window's calls are in wakes that changed nothing
+#   no output       over REPORT_NO_OUTPUT_TOKENS tokens in the window, and no PR, commit or
+#                   milestone in it and no message from the human
+#   spinning        a target of its scarce-run launches is stopped or parked; or at least
+#                   REPORT_SPIN_CALLS calls and nothing to show (no PR opened or merged, no
+#                   commit, no passed trial, no call that writes)
+#   waiting on you  idle, or its turn has ended, and its last message has a "Needs you:"
+#                   sentence, or a recap newer than the human's last message names an action
+#                   for the human ("your call", "you choose", "waiting on you" ...)
+#   on track        something to show in the window
+#   active          calls in the window, nothing to show yet
+#   quiet           nothing in the window
+# The context budget (BOARD_CONTEXT_BUDGET) is no verdict: CTX has a "!" and the header counts
+# the sessions over it.
+# Order: waiting on you; stale, idle-burn, no output, spinning; on track and active by
+# volume; quiet.
+#
+# Milestones: what a project counts as progress (dex entries caught, story checkpoints
+# passed ...), from a command the project supplies. Every project in BOARD_PROJECTS with a
+# session in the window must supply one: without it the header and its sessions say
+# "milestones: NOT SUPPLIED" (the report is still written).
+#   REPORT_MILESTONES   lines "PROJECT-FOLDER-NAME<TAB>COMMAND" (the folder name of the
+#                       project's main worktree). The command runs once per report with sh -c
+#                       in that folder, with REPORT_SINCE_EPOCH and REPORT_UNTIL_EPOCH (the
+#                       window, [since, until)) and REPORT_PROJECT_DIR in its environment,
+#                       for at most REPORT_MILESTONES_TIMEOUT seconds (20). It prints lines
+#                         KEY<TAB>LABEL<TAB>COUNT[<TAB>DETAIL]
+#                       KEY: a session id or a prefix of one (6 characters or more), a
+#                       worktree path, a branch name, or * for the whole project; a session
+#                       shows the lines its key matches, and * lines go in the header as
+#                       "Project milestones". COUNT is a whole number; DETAIL, when given, the
+#                       ids of the items counted, comma-separated, as many as COUNT. A command
+#                       that fails or is slow gives "milestones: unavailable (<reason>)" once
+#                       in the header, never a failed report.
+#   The rule a counter follows: its counts come from records a program wrote (a results
+#   table, a ledger, git, the tracker), never from what an agent said it did, and each label
+#   names a thing a person could verify. "milestones --check" tests what it can of that: the
+#   command exits 0 in time; every line parses; two runs over one window agree; the window's
+#   counts are the sum of its two halves' (key by key, label by label); DETAIL has as many
+#   items as COUNT; a window of no time counts nothing.
+#   Example, a ledger the project's programs append "EPOCH<TAB>KEY<TAB>LABEL<TAB>ITEM" to:
+#     awk -F '\t' -v s="$REPORT_SINCE_EPOCH" -v u="$REPORT_UNTIL_EPOCH" '$1 >= s && $1 < u {
+#       k = $2 "\t" $3; n[k]++; d[k] = d[k] (d[k] == "" ? "" : ",") $4 }
+#       END { for (k in n) print k "\t" n[k] "\t" d[k] }' "$REPORT_PROJECT_DIR/ledger.tsv"
+# (The Discord message has its own order, above.)
+#
+# Config: the board's file and variables (dev/status-board.conf.example), of which this
+# script reads BOARD_TRANSCRIPTS_DIR, BOARD_SESSIONS_DIR, BOARD_SESSION_WINDOW_MIN,
+# BOARD_CONTEXT_BUDGET, BOARD_GH_CACHE_SEC and the three BOARD_QUOTA_ variables, and its own.
+# A variable set in the environment wins over the file.
+#   REPORT_STALE_MIN        60
+#   REPORT_IDLE_WAKES       6
+#   REPORT_IDLE_SHARE       80
+#   REPORT_SPIN_CALLS       150
+#   REPORT_SHORT_REPLY      300
+#   REPORT_TAIL_MB          megabytes read from the end of one transcript (64). A transcript is
+#                           walked back only as far as the window; when the window reaches
+#                           further than this, the block says what its counts cover.
+#   REPORT_WRITE_TOOLS      "Write Edit MultiEdit NotebookEdit"
+#   REPORT_CHANGE_COMMANDS  a regular expression (of python3) over a shell command
+#   REPORT_NO_OUTPUT_TOKENS 20000000
+#   REPORT_MILESTONES, REPORT_MILESTONES_TIMEOUT  above
+#
+# Other environment: GH (the gh executable, default gh), TEAM_REPORT_NOTIFY (the notify.sh to
+# post with, default the one beside this script), TEAM_REPORT_NOW (epoch seconds, for tests).
+#
+# The registry and transcript formats are not a documented interface and may change: a field
+# that is missing costs a line of the report, never the report.
+# The program is dev/lib/team_report.py; dev/lib/agent-sessions.sh reads the config and
+# dev/lib/agent_sessions.py is the session reader shared with the board. Needs python3.
+# git and gh are optional: what needs a missing one is left out, with a note.
+# Exit codes: 0 whenever the report was written, also with notes; 4 usage error; 1 no python3
+# or no agent-sessions.sh.
+
+set -u
+
+LIB=$(dirname "$0")/agent-sessions.sh
+[ -f "$LIB" ] || { echo "team-report: $LIB not found (this script sources it)" >&2; exit 1; }
+# shellcheck source=dev/lib/agent-sessions.sh
+. "$LIB"
+agent_sessions_conf team-report "REPORT_STALE_MIN REPORT_IDLE_WAKES REPORT_IDLE_SHARE
+REPORT_SPIN_CALLS REPORT_SHORT_REPLY REPORT_TAIL_MB REPORT_WRITE_TOOLS REPORT_CHANGE_COMMANDS
+REPORT_NO_OUTPUT_TOKENS REPORT_MILESTONES REPORT_MILESTONES_TIMEOUT" "$@"
+TEAM_REPORT_NOTIFY=${TEAM_REPORT_NOTIFY:-$(dirname "$0")/notify.sh}
+export TEAM_REPORT_NOTIFY
+
+command -v python3 >/dev/null 2>&1 || { echo "team-report: python3 not found" >&2; exit 1; }
+
+exec python3 -I "$(dirname "$0")/team_report.py" "$@"

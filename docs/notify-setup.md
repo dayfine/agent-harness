@@ -99,6 +99,31 @@ Commands below are run from the repo root.
    The scheduler runs it as you, so it needs the webhook file and, for the PR
    counts, `gh` on its `PATH` and logged in.
 
+   For the plan's usage windows, have it also run `sh dev/lib/status-board.sh --quota-alert`
+   every 10 minutes: one `needs-you` push when a window is critical, or runaway (its last
+   hour ran at `BOARD_QUOTA_RUNAWAY_X`, default 4, times the even pace and it will run out
+   before its reset; at most one a day), and nothing otherwise (it needs the quota log,
+   `BOARD_QUOTA_LOG`). A window that is merely fast (set to run out a little early) is not
+   pushed unless you set `BOARD_QUOTA_ALERT_FAST=1`.
+
+7. **Optional: a team report twice a day.** `team-report.sh` gives each live
+   session a block: its goal, what it has to show for the last 24 hours, what
+   it cost, and a verdict (waiting on you, stale, idle-burn, spinning, on
+   track, active, quiet). `--send` posts its digest as one `info` message
+   whose key names the half-day: on Discord a summary and a card per session
+   (embeds, as Discord renders no table in a message), elsewhere one line.
+   To give a session a name you will recognize there, type `Name: ...` in it,
+   or list it in `~/.config/agent-harness/session-names.tsv`
+   (`team-report.sh names` prints the ids). A cron line for 08:00 and 20:00,
+   with the script's full path:
+
+   ```sh
+   0 8,20 * * * sh /full/path/to/dev/lib/team-report.sh --format digest --send
+   ```
+
+   It reads the board's config, and the same note about `gh` applies. Run it
+   with no option for the full report on the terminal.
+
 ## What gets sent
 
 - Three kinds, shown as a prefix with the project: `[needs you] alpha: ...`,
@@ -106,8 +131,9 @@ Commands below are run from the repo root.
   the board (`dev/lib/status-board.sh`), where it stays until
   `notify.sh resolve --key KEY`.
 - One line, under 200 characters, leading with what you would act on. The
-  digest is the one longer message. Discord content is cut at 1,900
-  characters.
+  team report is the one longer message: `send --discord-json FILE` posts a
+  message with embeds to Discord, checked against Discord's limits first.
+  Discord content is cut at 1,900 characters.
 - A key that already has an open item is not pushed again, and no key is
   pushed twice within 30 minutes (`--quiet-min`). Those messages are recorded
   as `suppressed` in the attention file, which never leaves the machine.

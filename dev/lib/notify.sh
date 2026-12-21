@@ -8,13 +8,22 @@
 # the hook, step by step: docs/notify-setup.md.
 #
 # Usage:
-#   notify.sh send --kind needs-you|done|info [--project NAME] [--key KEY] [--quiet-min N] TEXT...
+#   notify.sh send --kind needs-you|done|info [--project NAME] [--key KEY] [--quiet-min N]
+#                   [--discord-json FILE] TEXT...
 #       Record the message and push it to every configured sink. A TEXT of "-" reads stdin.
 #       Only needs-you opens an item, which stays open until it is resolved. A message is
 #       "suppressed" (recorded, not pushed) when KEY already has an open item, or was pushed
 #       in the last N minutes (default 30; 0 turns the window off). Without --key the key is
 #       a checksum of kind, project and text, so a loop that repeats itself is deduped too.
 #       --project defaults to the name of the git repo of the current directory.
+#       --discord-json FILE: the Discord sink posts this JSON body (a message with embeds, say)
+#       in place of the plain line. The file must parse as one object with no key but content,
+#       embeds, allowed_mentions and username, hold a content or an embed, and keep Discord's
+#       limits (content 2,000 characters; 10 embeds; 6,000 characters over all embeds; title
+#       256, description 4,096, 25 fields, field name 256, field value 1,024, footer text
+#       2,048, author name 256). With no allowed_mentions it is posted with none allowed. A
+#       file that fails any of this is not posted: the plain line goes instead, and stderr
+#       says why. Every other sink, the attention file and the dedupe use TEXT.
 #   notify.sh resolve --key KEY [--note TEXT]    close an open item
 #   notify.sh list                               open needs-you items, oldest first
 #   notify.sh test                               one test line to each sink; says which worked
@@ -42,7 +51,10 @@
 #   Notification                       send needs-you, key session:<session_id>, project = the
 #                                      repo of cwd, text = the event's message (200 characters).
 #                                      Types that ask for nothing (auth_success, agent_completed,
-#                                      elicitation_complete, ...) are ignored.
+#                                      elicitation_complete, ...) are ignored. When the
+#                                      session's entry in the live registry names its Remote
+#                                      Control page (bridgeSessionId), " · <link>" follows the
+#                                      text, so the answer is one tap away (python3 only).
 #   UserPromptSubmit, PostToolUse,     the session moved on: resolve its open item, so the next
 #   Stop, SessionEnd                   Notification of that session pushes again.
 #   anything else, or bad JSON         exit 0, nothing done.
@@ -67,6 +79,8 @@
 #                                only then is that one user allowed to be pinged
 #   NOTIFY_DESKTOP               needs-you (default) | all | 0
 #   NOTIFY_QUIET_MIN             default for --quiet-min (30)
+#   NOTIFY_SESSIONS_DIR          the agent CLI's live registry, for the hook's link (default
+#                                ${CLAUDE_CONFIG_DIR:-~/.claude}/sessions)
 #   NOTIFY_CURL, NOTIFY_OSASCRIPT, NOTIFY_PYTHON, NOTIFY_NOW (epoch seconds)   for tests
 #
 # Needs: curl for Discord, and python3 or jq to build the JSON. Each missing tool skips its
@@ -78,6 +92,7 @@ set -u
 
 ATTN=${NOTIFY_ATTENTION_FILE:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/agent-harness/attention.tsv}
 WEBHOOK_FILE=${NOTIFY_DISCORD_WEBHOOK_FILE:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/agent-harness/discord-webhook}
+SESSIONS_DIR=${NOTIFY_SESSIONS_DIR:-${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/sessions}
 CURL=${NOTIFY_CURL:-curl}
 PYTHON=${NOTIFY_PYTHON:-python3}
 QUIET_DEFAULT=${NOTIFY_QUIET_MIN:-30}
@@ -91,7 +106,8 @@ CR=$(printf '\r')
 _usage() {
   [ $# -eq 0 ] || echo "notify: $*" >&2
   cat >&2 <<'EOF'
-usage: notify.sh send --kind needs-you|done|info [--project NAME] [--key KEY] [--quiet-min N] TEXT...
+usage: notify.sh send --kind needs-you|done|info [--project NAME] [--key KEY] [--quiet-min N]
+                      [--discord-json FILE] TEXT...
        notify.sh resolve --key KEY [--note TEXT]
        notify.sh list | test | hook
 EOF
@@ -187,6 +203,68 @@ else:
     allowed = {"parse": ["users"]}
 json.dump({"content": content[:1900], "allowed_mentions": allowed}, sys.stdout)
 '
+# Checks a --discord-json file against Discord's limits and prints the body to post; on a file
+# that must not be posted, one line on stderr and exit 1.
+PY_CHECK='
+import json, sys
+LIMITS = {"title": 256, "description": 4096}
+def refuse(why):
+    sys.stderr.write(why + "\n")
+    sys.exit(1)
+def size(value, most, what, needed=False):
+    if value is None and not needed:
+        return 0
+    if not isinstance(value, str) or (needed and not value.strip()):
+        refuse(what + " is not a text" if not isinstance(value, str) else what + " is empty")
+    if len(value) > most:
+        refuse("%s has %d characters, over %d" % (what, len(value), most))
+    return len(value)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        body = json.load(f)
+except (OSError, ValueError):
+    refuse("it does not parse as JSON")
+if not isinstance(body, dict):
+    refuse("it is not a JSON object")
+extra = sorted(set(body) - {"content", "embeds", "allowed_mentions", "username"})
+if extra:
+    refuse("it has the key " + str(extra[0])[:40])
+size(body.get("content"), 2000, "content")
+size(body.get("username"), 80, "username")
+embeds = body.get("embeds", [])
+if not isinstance(embeds, list) or len(embeds) > 10:
+    refuse("embeds is not a list of at most 10")
+if not embeds and not body.get("content"):
+    refuse("it has no content and no embed")
+if not isinstance(body.get("allowed_mentions", {}), dict):
+    refuse("allowed_mentions is not an object")
+total = 0
+for n, embed in enumerate(embeds, 1):
+    if not isinstance(embed, dict):
+        refuse("embed %d is not an object" % n)
+    for key, most in LIMITS.items():
+        total += size(embed.get(key), most, "embed %d %s" % (n, key))
+    colour = embed.get("color")
+    if colour is not None and (not isinstance(colour, int) or isinstance(colour, bool) or not 0 <= colour <= 0xFFFFFF):
+        refuse("embed %d color is not a number from 0 to 16777215" % n)
+    fields = embed.get("fields", [])
+    if not isinstance(fields, list) or len(fields) > 25:
+        refuse("embed %d fields is not a list of at most 25" % n)
+    for field in fields:
+        if not isinstance(field, dict):
+            refuse("embed %d has a field that is not an object" % n)
+        total += size(field.get("name"), 256, "embed %d field name" % n, True)
+        total += size(field.get("value"), 1024, "embed %d field value" % n, True)
+    for part, key, most in (("footer", "text", 2048), ("author", "name", 256)):
+        if isinstance(embed.get(part), dict):
+            total += size(embed[part].get(key), most, "embed %d %s %s" % (n, part, key))
+        elif embed.get(part) is not None:
+            refuse("embed %d %s is not an object" % (n, part))
+if total > 6000:
+    refuse("its embeds have %d characters, over 6000" % total)
+body.setdefault("allowed_mentions", {"parse": []})
+json.dump(body, sys.stdout)
+'
 # shellcheck disable=SC2016  # $head, $mention and $uid are jq's variables, not the shell's
 JQ_BODY='
 { content: (((if $mention != "" then $mention + " " else "" end) + $head + .)[0:1900]),
@@ -196,6 +274,7 @@ JQ_BODY='
 '
 
 # _discord HEAD MENTION TEXT -> one line: ok | none (no webhook) | skipped (why) | failed (why).
+# With DISCORD_JSON set (send --discord-json), that file is the body when PY_CHECK passes it.
 # A subshell with xtrace off: the URL exists only here. curl takes it as a config on stdin,
 # because an argument (--url "$url") would show in the process list for as long as curl runs.
 # curl's own output is dropped, so no curl message can carry the URL either.
@@ -233,7 +312,19 @@ EOF
   command -v "$CURL" >/dev/null 2>&1 || { echo "skipped (curl not found)"; exit 0; }
   uid=$(printf '%s' "$2" | sed -n 's/^<@!\{0,1\}\([0-9]\{1,\}\)>$/\1/p')
   body=$(mktemp "${TMPDIR:-/tmp}/notify.XXXXXX") || { echo "failed (mktemp)"; exit 0; }
-  if command -v "$PYTHON" >/dev/null 2>&1; then
+  if [ -n "${DISCORD_JSON:-}" ]; then
+    if ! command -v "$PYTHON" >/dev/null 2>&1; then
+      echo "notify: --discord-json not used (no python3 to check it); sending the plain text" >&2
+    elif why=$("$PYTHON" -I -c "$PY_CHECK" "$DISCORD_JSON" 2>&1 > "$body"); then
+      :
+    else
+      : > "$body"
+      echo "notify: --discord-json not used ($(printf '%s' "$why" | head -n 1 | cut -c1-120)); sending the plain text" >&2
+    fi
+  fi
+  if [ -s "$body" ]; then
+    :
+  elif command -v "$PYTHON" >/dev/null 2>&1; then
     printf '%s' "$3" | "$PYTHON" -I -c "$PY_BODY" "$1" "$2" "$uid" > "$body" 2>/dev/null
   elif command -v jq >/dev/null 2>&1; then
     printf '%s' "$3" | jq -Rs --arg head "$1" --arg mention "$2" --arg uid "$uid" "$JQ_BODY" > "$body" 2>/dev/null
@@ -367,8 +458,10 @@ _send_cmd() {
   project=""
   key=""
   quiet=$QUIET_DEFAULT
+  DISCORD_JSON=""
   while [ $# -gt 0 ]; do
     case $1 in
+      --discord-json) [ $# -ge 2 ] || _usage "--discord-json needs a file"; DISCORD_JSON=$2; shift 2 ;;
       --kind) [ $# -ge 2 ] || _usage "--kind needs a value"; kind=$2; shift 2 ;;
       --project) [ $# -ge 2 ] || _usage "--project needs a value"; project=$2; shift 2 ;;
       --key) [ $# -ge 2 ] || _usage "--key needs a value"; key=$2; shift 2 ;;
@@ -454,6 +547,27 @@ def field(key, cap):
 for key, cap in (("hook_event_name", 40), ("session_id", 100), ("notification_type", 40),
                  ("cwd", 4000), ("message", int(sys.argv[1]))):
     print(field(key, cap))
+# The Remote Control page of the session, when its entry in the live registry names one. An
+# entry may carry data after its JSON object, and every field is optional.
+import os, re
+link = ""
+try:
+    names = os.listdir(sys.argv[2]) if d.get("hook_event_name") == "Notification" else []
+except OSError:
+    names = []
+for name in names:
+    if not name.endswith(".json"):
+        continue
+    try:
+        with open(os.path.join(sys.argv[2], name), encoding="utf-8", errors="replace") as f:
+            entry = json.JSONDecoder().raw_decode(f.read().lstrip())[0]
+    except (OSError, ValueError):
+        continue
+    if isinstance(entry, dict) and entry.get("sessionId") == d.get("session_id"):
+        bridge = entry.get("bridgeSessionId")
+        if isinstance(bridge, str) and re.match(r"^session_[A-Za-z0-9]+$", bridge):
+            link = "https://claude.ai/code/" + bridge
+print(link)
 '
 # shellcheck disable=SC2016  # $cap is jq's variable
 JQ_HOOK='
@@ -467,7 +581,7 @@ else error("not an object") end
 _hook_cmd() {
   payload=$(cat)
   if command -v "$PYTHON" >/dev/null 2>&1; then
-    fields=$(printf '%s' "$payload" | "$PYTHON" -I -c "$PY_HOOK" "$HOOK_TEXT_MAX") || return 0
+    fields=$(printf '%s' "$payload" | "$PYTHON" -I -c "$PY_HOOK" "$HOOK_TEXT_MAX" "$SESSIONS_DIR") || return 0
   elif command -v jq >/dev/null 2>&1; then
     fields=$(printf '%s' "$payload" | jq -r --arg cap "$HOOK_TEXT_MAX" "$JQ_HOOK") || return 0
   else
@@ -479,6 +593,7 @@ _hook_cmd() {
     IFS= read -r h_type
     IFS= read -r h_cwd
     IFS= read -r h_message
+    IFS= read -r h_link || :
   } <<EOF
 $fields
 EOF
@@ -492,6 +607,9 @@ EOF
       [ -n "${h_message:-}" ] || h_message="a session is waiting for you"
       h_project=-
       [ -n "${h_cwd:-}" ] && h_project=$(_project_of "$h_cwd" "$(basename "$h_cwd")")
+      case ${h_link:-} in
+        https://claude.ai/code/session_*) h_message="$h_message · $h_link" ;;
+      esac
       _send needs-you "$h_project" "session:$h_session" "$QUIET_DEFAULT" "$h_message"
       ;;
     UserPromptSubmit|PostToolUse|Stop|SessionEnd)

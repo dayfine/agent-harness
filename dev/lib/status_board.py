@@ -2,12 +2,21 @@
 # harness: reusable
 """status_board.py -- the program behind dev/lib/status-board.sh.
 
-Run it through status-board.sh, whose header is the manual (usage, sections,
-config, environment). Standard library only.
+Run it through status-board.sh, whose header is the manual and which reads the config first. The shared
+session reader is agent_sessions.py beside this file. Standard library only.
 """
+import os, sys
+
+sys.dont_write_bytecode = True      # import leaves no __pycache__ beside the harness
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agent_sessions  # noqa: E402
+from agent_sessions import *  # noqa: E402,F401,F403  # the shared reader, as one program
+
 import argparse, glob, json, os, re, shutil, signal, subprocess, sys, time, unicodedata
 from datetime import datetime, timezone
 
+PROG = "status-board"
+agent_sessions.PROG = PROG
 WIDTH = 100                 # columns; lines are cut to fit, never wrapped
 PR_FIELDS = "number,title,isDraft,statusCheckRollup,updatedAt,headRefName,reviewDecision"
 PR_ROWS = 10                # PR lines per project
@@ -15,138 +24,7 @@ STATUS_ROWS = 12            # lines of one project's scarce-run status
 SUB_ROWS = 5                # subagent lines per session, most recently written first
 DETAIL = " " * 23           # indent of a session's second line, under its name
 DIGEST_MAX = 1500           # characters of --digest
-USAGE_ERROR = 4
-
-HOME = os.path.expanduser("~")
-STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
-                         "agent-harness")
-GH = os.environ.get("GH") or "gh"
-
-
-def usage_error(message):
-    sys.stderr.write("status-board: %s\n" % message)
-    sys.exit(USAGE_ERROR)
-
-
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        self.print_usage(sys.stderr)
-        usage_error(message)
-
-
-def setting(name, default):
-    value = os.environ.get(name, "")
-    return value if value.strip() else default
-
-
-def int_setting(name, default):
-    try:
-        return int(setting(name, str(default)))
-    except ValueError:
-        usage_error("%s must be a whole number" % name)
-
-
-# ---------- text ----------
-
-def clean(text):
-    """One line with no control characters: nothing read from a file or GitHub moves the cursor."""
-    return "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in str(text))
-
-
-def columns(text):
-    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
-               for c in text)
-
-
-def clip(text, width):
-    text = clean(text)
-    if columns(text) <= width:
-        return text
-    out, used = [], 0
-    for c in text:
-        w = columns(c)
-        if used + w > width - 2:
-            break
-        out.append(c)
-        used += w
-    return "".join(out) + ".."
-
-
-def cell(text, width, right=False):
-    text = clip(text, width)
-    fill = " " * (width - columns(text))
-    return fill + text if right else text + fill
-
-
-def age(seconds):
-    if seconds is None:
-        return "?"
-    s = max(0, int(seconds))
-    if s < 60:
-        return "%ds" % s
-    if s < 3600:
-        return "%dm" % (s // 60)
-    if s < 86400:
-        return "%dh%02dm" % (s // 3600, s % 3600 // 60)
-    return "%dd%02dh" % (s // 86400, s % 86400 // 3600)
-
-
-def parse_time(text):
-    """Epoch seconds from an ISO-8601 time or an epoch number; None when it is neither."""
-    text = (text or "").strip() if isinstance(text, str) else ""
-    if not text:
-        return None
-    if re.fullmatch(r"\d{9,11}", text):
-        return float(text)
-    try:
-        moment = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.timestamp()
-
-
-def since(now, text):
-    then = parse_time(text)
-    return None if then is None else now - then
-
-
-# ---------- commands and files ----------
-
-def run(cmd, cwd=None, timeout=15):
-    """(exit code, stdout, stderr); the code is None when the command could not run or timed out."""
-    try:
-        done = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, "", "timed out"
-    except OSError as error:
-        return None, "", error.strerror or "could not run"
-    return done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace")
-
-
-def git(root, *args):
-    if not shutil.which("git"):
-        return None
-    code, out, _ = run(["git", "-C", root] + list(args))
-    return out.strip() if code == 0 else None
-
-
-def read_tsv(path):
-    """Rows of a TSV with a header line as dicts; None when there is no such file."""
-    rows, header = [], None
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                cells = line.rstrip("\n").split("\t")
-                if header is None:
-                    header = cells
-                else:
-                    rows.append(dict(zip(header, cells)))
-    except OSError:
-        return None
-    return rows
+RECAP_CHARS = 100           # characters of a session's recap
 
 
 def open_attention_items(path):
@@ -162,38 +40,6 @@ def open_attention_items(path):
         elif event == "resolve":
             items.pop(key, None)
     return list(items.values())
-
-
-# The next three functions are the only ones that know where dev/lib/scarce-run.sh keeps its
-# config and ledger and what it writes there; keep them in step with that script (_load_conf).
-
-def main_worktree(root):
-    """The main worktree of root's repository, whose folder names the default ledger and whose
-    config a linked worktree falls back to; root itself when it is not in a repository."""
-    common = git(root, "rev-parse", "--git-common-dir")
-    return os.path.dirname(os.path.abspath(os.path.join(root, common))) if common else root.rstrip("/")
-
-
-def scarce_conf(root):
-    """The config scarce-run.sh reads in this project: the file SCARCE_RUN_CONF names, else
-    dev/scarce-run.conf of this worktree, else that of the main worktree. None with no file."""
-    named = os.environ.get("SCARCE_RUN_CONF")
-    places = [os.path.join(root, named)] if named else \
-        [os.path.join(top, "dev", "scarce-run.conf") for top in (root, main_worktree(root))]
-    return next((place for place in places if os.path.isfile(place)), None)
-
-
-def ledger_path(root):
-    """A project's scarce-run ledger: SCARCE_LEDGER as its config sets it (the file wins over
-    the environment), else <state dir>/<main worktree's folder name>/scarce-runs.tsv."""
-    conf, ledger = scarce_conf(root), os.environ.get("SCARCE_LEDGER", "")
-    if conf:
-        code, out, _ = run(["sh", "-c", 'SCARCE_REPO_ROOT=$2; . "$1" >/dev/null 2>&1; printf %s "${SCARCE_LEDGER:-}"',
-                            "sh", conf, root], cwd=root, timeout=5)
-        ledger = out.strip() if code == 0 else ledger
-    if ledger:
-        return os.path.join(root, os.path.expanduser(ledger))
-    return os.path.join(STATE_DIR, os.path.basename(main_worktree(root)), "scarce-runs.tsv")
 
 
 def ledger_state(path):
@@ -217,205 +63,6 @@ def ledger_state(path):
         elif event == "unpark":
             parked.pop(row.get("target"), None)
     return list(launches.values()), list(parked.values())
-
-
-# ---------- sessions ----------
-# Everything that reads Claude Code's session files is in this block and uses only the standard
-# library and git(); running_sessions() is its one entry point and returns plain dicts. A
-# per-session report can take the block whole. Neither format is documented: read every field
-# as optional.
-#   transcripts  <dir>/<project>/<session>.jsonl, and a session's subagents in
-#                <dir>/<project>/<session>/subagents/agent-<id>.jsonl (+ agent-<id>.meta.json)
-#   registry     <dir>/<pid>.json, one per running session: pid, sessionId, cwd, name, kind,
-#                status (busy, idle, shell), statusUpdatedAt and startedAt in epoch milliseconds
-
-TAIL_BYTES = 256 * 1024     # how much of a transcript's end is read
-STALE_AFTER = 3600          # a busy session with no write for this long is marked STALE
-RECAP_CHARS = 100
-USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-# What is wanted from a transcript, and the bytes a line must hold to be worth parsing for it.
-WANTED = {"cwd": b'"cwd"', "branch": b'"gitBranch"', "context": b'"usage"', "custom_title": b'"customTitle"',
-          "ai_title": b'"aiTitle"', "agent_name": b'"agentName"', "recap": b'"away_summary"',
-          "pr": b'"pr-link"', "pending": b'"turn_duration"'}
-
-
-def tail_lines(path):
-    """The lines in the last TAIL_BYTES of a file, newest first. Transcripts reach hundreds of
-    megabytes, so the whole file is never read."""
-    with open(path, "rb") as f:
-        start = max(0, f.seek(0, os.SEEK_END) - TAIL_BYTES)
-        f.seek(start)
-        lines = f.read(TAIL_BYTES).split(b"\n")
-    return reversed(lines[1:] if start else lines)
-
-
-def transcript_facts(path):
-    """The latest value of each WANTED fact in a transcript's tail; None for one not found.
-    context is input + cache read + cache creation tokens of the latest assistant line with usage.
-    (A user line with isMeta true is a scheduled or injected prompt, not the human.)"""
-    facts = dict.fromkeys(WANTED)
-    try:
-        lines = list(tail_lines(path))
-    except OSError:
-        return facts
-    for raw in lines:
-        if not any(facts[fact] is None and marker in raw for fact, marker in WANTED.items()):
-            continue
-        try:
-            entry = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        kind, subtype = entry.get("type"), entry.get("subtype")
-        for fact, key in (("cwd", "cwd"), ("branch", "gitBranch"), ("custom_title", "customTitle"),
-                          ("ai_title", "aiTitle"), ("agent_name", "agentName")):
-            if facts[fact] is None and isinstance(entry.get(key), str):
-                facts[fact] = entry[key]
-        message = entry.get("message")
-        usage = message.get("usage") if isinstance(message, dict) else None
-        if facts["context"] is None and kind == "assistant" and isinstance(usage, dict):
-            total = sum(v for v in (usage.get(k) for k in USAGE_KEYS) if isinstance(v, (int, float)))
-            if total > 0:
-                facts["context"] = int(total)
-        if facts["recap"] is None and kind == "system" and subtype == "away_summary" \
-                and isinstance(entry.get("content"), str):
-            facts["recap"] = (entry["content"], parse_time(entry.get("timestamp")))
-        if facts["pr"] is None and kind == "pr-link" and isinstance(entry.get("prNumber"), int):
-            facts["pr"] = entry["prNumber"]
-        if facts["pending"] is None and kind == "system" and subtype == "turn_duration" \
-                and isinstance(entry.get("pendingBackgroundAgentCount"), int):
-            facts["pending"] = entry["pendingBackgroundAgentCount"]
-    return facts
-
-
-_repo_names = {}
-
-
-def repo_name(cwd):
-    """The name of the git repo a directory is in, else the directory's own name."""
-    if not cwd:
-        return "?"
-    if cwd not in _repo_names:
-        top = git(cwd, "rev-parse", "--show-toplevel") if os.path.isdir(cwd) else None
-        _repo_names[cwd] = os.path.basename((top or cwd).rstrip("/")) or "?"
-    return _repo_names[cwd]
-
-
-def process_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
-def live_registry(sessions_dir):
-    """{session id: registry entry} for every entry whose process is alive; None with no folder."""
-    try:
-        names = os.listdir(sessions_dir)
-    except OSError:
-        return None
-    live = {}
-    for name in names:
-        if not name.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(sessions_dir, name), encoding="utf-8", errors="replace") as f:
-                entry = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(entry, dict):
-            continue
-        pid, session = entry.get("pid"), entry.get("sessionId")
-        if isinstance(pid, int) and pid > 0 and isinstance(session, str) and process_alive(pid):
-            live[session] = entry
-    return live
-
-
-def session_row(session_id, transcript, entry, now):
-    """One session as the board shows it, from its transcript (path, mtime) and registry entry;
-    either may be None."""
-    facts = transcript_facts(transcript[0]) if transcript else dict.fromkeys(WANTED)
-    entry = entry or {}
-    text = lambda value: value if isinstance(value, str) else ""
-    millis = lambda value: now - value / 1000.0 if isinstance(value, (int, float)) else None
-    row = {"id": session_id, "subs": [], "type": "",
-           "age": now - transcript[1] if transcript else None,
-           "context": facts["context"],
-           "project": repo_name(facts["cwd"] or text(entry.get("cwd"))),
-           "branch": facts["branch"] or "-",
-           "title": text(entry.get("name")) or facts["custom_title"] or facts["ai_title"] or facts["agent_name"]
-                    or session_id[:8],
-           "status": text(entry.get("status")), "status_age": millis(entry.get("statusUpdatedAt")),
-           "kind": text(entry.get("kind")), "pr": facts["pr"], "pending": facts["pending"] or 0,
-           "recap": facts["recap"][0] if facts["recap"] else "",
-           "recap_age": now - facts["recap"][1] if facts["recap"] and facts["recap"][1] else None}
-    row["stale"] = row["status"] == "busy" and row["age"] is not None and row["age"] > STALE_AFTER
-    return row
-
-
-def subagent_row(path, mtime, now):
-    row = session_row(os.path.basename(path)[len("agent-"):-len(".jsonl")], (path, mtime), None, now)
-    row["title"] = ""
-    try:
-        with open(path[:-len(".jsonl")] + ".meta.json", encoding="utf-8", errors="replace") as f:
-            meta = json.load(f)
-        if isinstance(meta, dict):
-            row["type"] = meta["agentType"] if isinstance(meta.get("agentType"), str) else ""
-            row["title"] = meta["description"] if isinstance(meta.get("description"), str) else ""
-    except (OSError, ValueError):
-        pass
-    return row
-
-
-def running_sessions(transcripts, sessions_dir, window, now):
-    """(rows, registry found). A row per main session that is alive in the registry, or whose
-    transcript (or a subagent's) was written within window seconds; its subagents written within
-    the window are in row["subs"]. Most recently written first. rows is None with no transcripts
-    folder and no registry."""
-    registry = live_registry(sessions_dir)
-    mains, subs = {}, {}    # session id -> (path, mtime); session id -> [(path, mtime)]
-    found = False
-    try:
-        project_dirs = [e.path for e in os.scandir(transcripts) if e.is_dir()]
-        found = True
-    except OSError:
-        project_dirs = []
-    for project_dir in project_dirs:
-        try:
-            entries = list(os.scandir(project_dir))
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                if entry.name.endswith(".jsonl") and entry.is_file():
-                    session, mtime = entry.name[:-len(".jsonl")], entry.stat().st_mtime
-                    if session not in mains or mtime > mains[session][1]:
-                        mains[session] = (entry.path, mtime)
-                elif entry.is_dir():
-                    for agent in os.scandir(os.path.join(entry.path, "subagents")):
-                        if agent.name.startswith("agent-") and agent.name.endswith(".jsonl"):
-                            mtime = agent.stat().st_mtime
-                            if now - mtime <= window:
-                                subs.setdefault(entry.name, []).append((agent.path, mtime))
-            except OSError:
-                continue
-    if registry is None and not found:
-        return None, False
-    shown = set(subs) | set(registry or {}) | {s for s, (_, mtime) in mains.items() if now - mtime <= window}
-    rows = []
-    for session in shown:
-        row = session_row(session, mains.get(session), (registry or {}).get(session), now)
-        row["subs"] = sorted((subagent_row(p, m, now) for p, m in subs.get(session, [])), key=lambda r: r["age"])
-        if session not in mains and row["subs"] and row["project"] == "?":
-            row["project"], row["branch"] = row["subs"][0]["project"], row["subs"][0]["branch"]
-        rows.append(row)
-    newest = lambda r: min([a for a in [r["age"]] + [s["age"] for s in r["subs"]] if a is not None] or [float("inf")])
-    rows.sort(key=newest)
-    return rows, registry is not None
 
 
 # ---------- projects and PRs ----------
@@ -529,15 +176,6 @@ def open_prs(slug, author, cache_sec):
     return prs, None
 
 
-def project_roots():
-    roots = []
-    for line in os.environ.get("BOARD_PROJECTS", "").splitlines():
-        root = os.path.expanduser(line.strip())
-        if root and not root.startswith("#") and root not in roots:
-            roots.append(root)
-    return roots or [os.environ.get("STATUS_BOARD_SELF_ROOT") or os.getcwd()]
-
-
 # ---------- the board ----------
 
 def gather(opts, now):
@@ -553,8 +191,15 @@ def gather(opts, now):
     if items is None:
         board["unchecked"].append("no attention file yet")
     for item in items or []:
+        if item.get("key", "").startswith("quota-"):
+            continue    # opened by --quota-alert: the window's line below says where it stands now
         board["needs"].append({"age": since(now, item.get("time")), "tag": "ask", "key": item.get("key", ""),
                                "project": item.get("project") or "-", "text": item.get("text", "")})
+    board["quota"] = quota_windows(now)
+    for window in board["quota"]:
+        if window["state"] in ("fast", "runaway", "critical"):
+            board["needs"].append({"age": window["age"], "tag": "quota", "key": "", "project": "plan",
+                                   "text": quota_brief(window, now)})
 
     for project in live:
         state = ledger_state(ledger_path(project["root"]))
@@ -609,13 +254,11 @@ def gather(opts, now):
         board["unchecked"].append("ready PRs not checked: %s" % board["prs_skipped"])
     board["needs"].sort(key=lambda need: -(need["age"] if need["age"] is not None else 0))
 
-    claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
     board["window"] = int_setting("BOARD_SESSION_WINDOW_MIN", 15)
     board["budget"] = int_setting("BOARD_CONTEXT_BUDGET", 150000)
     try:
-        board["sessions"], board["registry"] = running_sessions(
-            setting("BOARD_TRANSCRIPTS_DIR", os.path.join(claude_home, "projects")),
-            setting("BOARD_SESSIONS_DIR", os.path.join(claude_home, "sessions")), board["window"] * 60, now)
+        transcripts, sessions_dir = session_dirs()
+        board["sessions"], board["registry"] = running_sessions(transcripts, sessions_dir, board["window"] * 60, now)
         board["sessions_skipped"] = "no transcripts directory and no session registry"
     except Exception as error:  # the formats are not documented: a surprise there must not take the board down
         board["sessions"], board["registry"] = None, False
@@ -663,6 +306,9 @@ def screen(board, opts, now):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now))
     every = "   every %ds, Ctrl-C to leave" % opts.watch if opts.watch else ""
     add("STATUS BOARD   %s   %d project(s)%s" % (stamp, len(board["projects"]), every), "title")
+    for window in board["quota"]:
+        if window["state"] != "unknown":
+            add("QUOTA " + quota_line(window, now, WIDTH - len("QUOTA ")), QUOTA_STYLE.get(window["state"], ""))
     add()
 
     needs = board["needs"]
@@ -700,9 +346,11 @@ def screen(board, opts, now):
         add("      CTX         AGE  %s NAME, then project, branch and PR" % cell("STATUS", 11), "dim")
         for row in board["sessions"]:
             add("    %s %s  %s %s" % (context_cells(row, board["budget"]), cell(age(row["age"]), 6, True),
-                                      cell(status_cell(row), 11), row["title"]))
+                                      cell(status_cell(row), 11), row.get("label") or row["title"]))
             where = [row["project"], row["branch"], "main(bg)" if row["kind"] == "bg" else "main",
-                     "PR#%d" % row["pr"] if row["pr"] else "", "agents:%d" % row["pending"] if row["pending"] else ""]
+                     "PR#%d" % row["pr"] if row["pr"] else "", "agents:%d" % row["pending"] if row["pending"] else "",
+                     "was %s" % row["was"][:8] if row["was"] else "",
+                     "also pid %s" % ",".join(str(pid) for pid in row["also_pids"]) if row["also_pids"] else ""]
             add(DETAIL + "  ".join(x for x in where if x), "dim")
             if row["recap"]:
                 add("%srecap %s ago: %s" % (DETAIL, age(row["recap_age"]), clip(row["recap"], RECAP_CHARS)), "dim")
@@ -760,7 +408,8 @@ def screen(board, opts, now):
     return out
 
 
-STYLES = {"title": "1", "head": "1", "hot": "1;31", "dim": "2"}
+STYLES = {"title": "1", "head": "1", "hot": "1;31", "warn": "1;33", "dim": "2"}
+QUOTA_STYLE = {"fast": "warn", "runaway": "hot", "critical": "hot"}
 MARKS = (("OVER", "1;31"), ("STALE", "1;31"), ("ci:fail", "31"), ("ci:ok", "32"), ("ci:run", "33"))
 
 
@@ -781,7 +430,9 @@ def paint(lines, width, colour):
 def digest(board, now):
     """NEEDS YOU and one count line per other section, in at most DIGEST_MAX characters."""
     needs = board["needs"]
-    head = ["status board %s" % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now)), "NEEDS YOU (%d)" % len(needs)]
+    head = ["status board %s" % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))]
+    head += ["quota " + quota_line(window, now) for window in board["quota"] if window["state"] != "unknown"]
+    head.append("NEEDS YOU (%d)" % len(needs))
     items = ["- %s %s %s: %s" % (age(n["age"]), n["tag"], clip(n["project"], 24), clip(n["text"], 140)) for n in needs]
     if board["sessions"] is None:
         sessions = "sessions skipped"
@@ -816,6 +467,34 @@ def digest(board, now):
 
 def clock():
     return float(os.environ["STATUS_BOARD_NOW"]) if os.environ.get("STATUS_BOARD_NOW") else time.time()
+
+
+def quota_alert(now):
+    """One needs-you push per plan window that is critical or runaway, and fast only with
+    BOARD_QUOTA_ALERT_FAST=1. The key names the window, its reset time (to the minute) and the
+    state, and a runaway's also the day, and notify.sh keeps the item open, so each state of a
+    window is pushed once (a runaway at most once a day)."""
+    notify = os.environ.get("STATUS_BOARD_NOTIFY") or ""
+    states = ("critical", "runaway") + (("fast",) if setting("BOARD_QUOTA_ALERT_FAST", "0") == "1" else ())
+    for window in quota_windows(now):
+        if window["state"] not in states:
+            continue
+        if not os.path.isfile(notify):
+            print("status-board: not sent, no notify.sh beside this script")
+            continue
+        times = ["%s %s" % (word, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(window[key])).strip())
+                 for word, key in (("out", "out"), ("resets", "resets")) if window[key] is not None]
+        text = "; ".join(part for part in (quota_brief(window, now), ", ".join(quota_paces(window)), ", ".join(times))
+                         if part)
+        key = "quota-%s-%d-%s" % (window["name"], round(window["resets"] / 60.0) * 60, window["state"])
+        if window["state"] == "runaway":
+            key += time.strftime("-%Y%m%d", time.localtime(now))
+        code, out, err = run(["sh", notify, "send", "--kind", "needs-you", "--project", "quota", "--key", key, text],
+                             timeout=60)
+        said = [clean(line) for line in (out + err).splitlines() if line.strip()]
+        print("\n".join(said) if said else "status-board: notify.sh said nothing (%s)"
+              % ("exit %d" % code if code is not None else "it did not run"))
+    return 0
 
 
 def frame(opts, colour, rows=None):
@@ -857,6 +536,8 @@ def main():
                     description="One screen: what needs you, what is running, where each PR stands.")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="redraw every SECONDS until Ctrl-C")
     parser.add_argument("--digest", action="store_true", help="short plain text to post with notify.sh")
+    parser.add_argument("--quota-alert", action="store_true",
+                        help="no board: push a plan window that is FAST or CRITICAL through notify.sh")
     parser.add_argument("--no-gh", action="store_true", help="no GitHub calls; the PRS section is skipped")
     parser.add_argument("--plain", action="store_true", help="no colour")
     parser.add_argument("--config", metavar="FILE", help="config file (a sourced shell file)")
@@ -865,12 +546,17 @@ def main():
         parser.error("--watch needs a whole number of seconds, 1 or more")
     if opts.watch and opts.digest:
         parser.error("--watch and --digest do not go together")
-    for name in ("BOARD_SESSION_WINDOW_MIN", "BOARD_CONTEXT_BUDGET", "BOARD_GH_CACHE_SEC"):
+    if opts.quota_alert and (opts.watch or opts.digest):
+        parser.error("--quota-alert goes with neither --watch nor --digest")
+    for name in ("BOARD_SESSION_WINDOW_MIN", "BOARD_CONTEXT_BUDGET", "BOARD_GH_CACHE_SEC",
+                 "BOARD_QUOTA_CRITICAL_HOURS", "BOARD_QUOTA_CRITICAL_PCT"):
         int_setting(name, 0)
     os.environ.update({"GIT_OPTIONAL_LOCKS": "0", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"})
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     colour = sys.stdout.isatty() and not opts.plain and not os.environ.get("NO_COLOR")
+    if opts.quota_alert:
+        return quota_alert(clock())
     if opts.digest:
         now = clock()
         print(digest(gather(opts, now), now))

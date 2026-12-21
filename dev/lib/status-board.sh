@@ -7,25 +7,55 @@
 #
 # Usage:
 #   status-board.sh [--watch SECONDS] [--digest] [--no-gh] [--plain] [--config FILE]
+#   status-board.sh --quota-alert [--config FILE]
 #     --watch N   redraw every N seconds until Ctrl-C (one write per frame, no flicker)
 #     --digest    plain text of at most 1,500 characters: the NEEDS YOU items and one count
 #                 line per other section, to post with notify.sh:
 #                   status-board.sh --digest | notify.sh send --kind info --key board-digest -
+#     --quota-alert
+#                 for a scheduler: no board. For each plan window that is CRITICAL or RUNAWAY
+#                 (and FAST, only with BOARD_QUOTA_ALERT_FAST=1), one push with the percentage,
+#                 the pace, the projected end and the reset time:
+#                   notify.sh send --kind needs-you --project quota \
+#                     --key quota-<week|5h>-<reset time, epoch to the minute>-<state> TEXT
+#                 where a runaway's key ends -runaway-<YYYYMMDD>. What notify.sh answered is
+#                 printed. With no such window nothing is sent or printed. notify.sh keeps the
+#                 item open, so each state of a window is pushed once, a runaway at most once
+#                 a day. Exit 0 either way.
+#                 RUNAWAY: the last hour's pace is BOARD_QUOTA_RUNAWAY_X (4) times the even
+#                 pace (100% over the window's length) or more, and the window is projected to
+#                 run out before its reset: use that has run away, not a week that merely ends
+#                 early (FAST).
 #     --no-gh     no GitHub calls: the PRS section is skipped
 #     --plain     no colour (also when NO_COLOR is set or the output is not a terminal)
 #     --config    config file (default ${XDG_CONFIG_HOME:-~/.config}/agent-harness/board.conf,
 #                 or STATUS_BOARD_CONF)
 #
+# Under the title, one QUOTA line per plan window that the quota log has a reading for (the
+# week, the 5-hour window):
+#   QUOTA week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset  FAST
+# The pace is over the whole window so far, "last hour" over the log's rows of the last hour,
+# and the state says where the pace leads: ok (the window lasts to its reset), FAST (it runs
+# out before the reset at the whole window's pace), CRITICAL (it runs out within
+# BOARD_QUOTA_CRITICAL_HOURS at either pace, or BOARD_QUOTA_CRITICAL_PCT is used; the line
+# then leads with the pace that says so), STALE (no reading for 30 minutes: the last one and
+# its age). A pace needs 10 minutes behind it; before that the window is ok. A window whose
+# reset time has passed is shown as reset, at 0%. The log is written by a status line script;
+# with no log there is no line.
+#
 # Sections. One whose source is absent is one "skipped" line, never an error.
 #   NEEDS YOU       open items of the attention file (notify.sh), targets parked in a
-#                   project's scarce-run ledger, and PRs that are ready (not draft) with green
-#                   checks. Oldest first.
+#                   project's scarce-run ledger, PRs that are ready (not draft) with green
+#                   checks, and a plan window that is FAST, RUNAWAY or CRITICAL (the items that
+#                   --quota-alert opened are not listed beside it). Oldest first.
 #   RUNNING         Scarce launches not yet closed. Agent sessions: every session in the live
 #                   registry (BOARD_SESSIONS_DIR) whose process is alive, and every session
 #                   whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes,
 #                   with its subagents under it. Per session: context size (OVER above the
 #                   budget), time since the last write, status and its age (STALE: busy with
-#                   no write for an hour), project, branch, PR, name, and the latest recap
+#                   no write for an hour), project, branch, PR, its label (the name the names
+#                   file or a "Name: ..." line of the human gives it, else its title, with
+#                   its project: dev/lib/agent_sessions.py), and the latest recap
 #                   the session wrote for an absent user. Only the last 256 KB of a transcript
 #                   is read. The registry and transcript formats are not documented and may
 #                   change: every field is optional, and a missing one is a "?" or a blank.
@@ -49,6 +79,11 @@
 #   BOARD_GH_CACHE_SEC        seconds a gh answer is reused (120)
 #   BOARD_HANDOFF_GLOB        handoff docs, relative to a project root
 #                             (dev/notes/next-session-priorities-*.md)
+#   BOARD_QUOTA_LOG           the quota log: a TSV with the header epoch, five_hour_pct,
+#                             five_hour_resets, seven_day_pct, seven_day_resets (default
+#                             ${XDG_STATE_HOME:-~/.local/state}/agent-harness/quota-log.tsv)
+#   BOARD_QUOTA_CRITICAL_HOURS  CRITICAL when a window runs out within this many hours (12)
+#   BOARD_QUOTA_CRITICAL_PCT    CRITICAL at this percentage used (90)
 #
 # Scarce-run ledger of a project, found as dev/lib/scarce-run.sh finds it: SCARCE_LEDGER from
 # its dev/scarce-run.conf (or the file SCARCE_RUN_CONF names; a linked worktree falls back to
@@ -56,7 +91,12 @@
 # worktree's folder name>/scarce-runs.tsv.
 #
 # Other environment: GH (the gh executable, default gh), HANDOFF_TZ (the zone that defines
-# "today" for handoff age, default UTC), STATUS_BOARD_NOW (epoch seconds, for tests).
+# "today" for handoff age, default UTC), STATUS_BOARD_NOTIFY (the notify.sh that --quota-alert
+# posts with, default the one beside this script), STATUS_BOARD_NOW (epoch seconds, for tests).
+#
+# The program is dev/lib/status_board.py. The config is read by dev/lib/agent-sessions.sh, which
+# this script sources; the session reader, the quota reader and the ledger's location are in
+# dev/lib/agent_sessions.py, which dev/lib/team_report.py shares.
 #
 # Needs python3. git and gh are optional: what needs a missing one is skipped with a reason.
 # Exit codes: 0 whenever the board was drawn, also with skipped sections; 4 usage error;
@@ -64,52 +104,14 @@
 
 set -u
 
-SELF_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-BOARD_VARS="BOARD_PROJECTS BOARD_SESSION_WINDOW_MIN BOARD_CONTEXT_BUDGET BOARD_TRANSCRIPTS_DIR
-BOARD_SESSIONS_DIR BOARD_ATTENTION_FILE BOARD_PR_AUTHOR BOARD_GH_CACHE_SEC BOARD_HANDOFF_GLOB"
-
-conf=""
-named=0
-prev=""
-for arg in "$@"; do
-  [ "$prev" = --config ] && { conf=$arg; named=1; }
-  case $arg in
-    --config=*) conf=${arg#--config=}; named=1 ;;
-  esac
-  prev=$arg
-done
-if [ "$named" -eq 0 ] && [ -n "${STATUS_BOARD_CONF:-}" ]; then
-  conf=$STATUS_BOARD_CONF
-  named=1
-fi
-[ "$named" -eq 1 ] || conf=${XDG_CONFIG_HOME:-${HOME:-}/.config}/agent-harness/board.conf
-case $conf in
-  */*) ;;
-  *) conf=./$conf ;;
-esac
-
-if [ -f "$conf" ]; then
-  # A variable already in the environment wins over the file: keep it, source, put it back.
-  for v in $BOARD_VARS; do eval "[ -z \"\${$v+x}\" ] || _env_$v=\$$v"; done
-  # shellcheck disable=SC1090  # the config is the user's file
-  . "$conf"
-  for v in $BOARD_VARS; do eval "[ -z \"\${_env_$v+x}\" ] || $v=\$_env_$v"; done
-elif [ "$named" -eq 1 ]; then
-  echo "status-board: no config file at $conf" >&2
-  exit 4
-fi
-for v in $BOARD_VARS; do
-  # shellcheck disable=SC2163  # exporting the variable that $v names is the point
-  export "$v"
-done
-STATUS_BOARD_SELF_ROOT=$SELF_ROOT
-export STATUS_BOARD_SELF_ROOT
+LIB=$(dirname "$0")/agent-sessions.sh
+[ -f "$LIB" ] || { echo "status-board: $LIB not found (this script sources it)" >&2; exit 1; }
+# shellcheck source=dev/lib/agent-sessions.sh
+. "$LIB"
+agent_sessions_conf status-board "" "$@"
+STATUS_BOARD_NOTIFY=${STATUS_BOARD_NOTIFY:-$(dirname "$0")/notify.sh}
+export STATUS_BOARD_NOTIFY
 
 command -v python3 >/dev/null 2>&1 || { echo "status-board: python3 not found" >&2; exit 1; }
 
-self=$0
-while [ -L "$self" ]; do
-  link=$(readlink "$self")
-  case "$link" in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
-done
-exec python3 -I "$(dirname "$self")/status_board.py" "$@"
+exec python3 -I "$(dirname "$0")/status_board.py" "$@"

@@ -1,9 +1,9 @@
 # harness: template
-# status-board.conf.example -- settings for dev/lib/status-board.sh.
+# status-board.conf.example -- settings for dev/lib/status-board.sh and dev/lib/team-report.sh.
 # Copy it to ~/.config/agent-harness/board.conf (or anywhere, and point STATUS_BOARD_CONF or
 # --config at it) and edit. Keep your copy outside the repo: it lists folders of your machine.
 #
-# It is a shell file that the board sources: keep it to assignments. Every variable is
+# It is a shell file that both scripts source: keep it to assignments. Every variable is
 # optional, and one that is set in the environment wins over this file.
 
 # The projects on the board: absolute roots, one per line. A linked worktree may be listed
@@ -35,3 +35,68 @@ $HOME/src/beta
 # Handoff docs, relative to each project root; the newest is the one with the latest
 # YYYY-MM-DD in its file name (the rule of dev/lib/session-brief.sh).
 #BOARD_HANDOFF_GLOB="dev/notes/next-session-priorities-*.md"
+
+# The plan's usage windows: the QUOTA lines of the board and of the report, and
+# "status-board.sh --quota-alert". The log is a TSV that a status line script appends to, about
+# one row a minute, with the header epoch, five_hour_pct, five_hour_resets, seven_day_pct,
+# seven_day_resets (percentages 0-100, reset times in epoch seconds, a field may be empty).
+#BOARD_QUOTA_LOG="$HOME/.local/state/agent-harness/quota-log.tsv"
+
+# A window is CRITICAL when it is projected to run out within this many hours, or when this
+# percentage of it is used.
+#BOARD_QUOTA_CRITICAL_HOURS=12
+#BOARD_QUOTA_CRITICAL_PCT=90
+# RUNAWAY: the last hour's pace is at least this many times the even pace (100% over the
+# window's length), and the window will run out before its reset. --quota-alert pushes it at
+# most once a day, and pushes a plain FAST window only with BOARD_QUOTA_ALERT_FAST=1.
+#BOARD_QUOTA_RUNAWAY_X=4
+#BOARD_QUOTA_ALERT_FAST=0
+
+# ---- dev/lib/team-report.sh ----
+# The report reads the session folders, BOARD_SESSION_WINDOW_MIN, BOARD_CONTEXT_BUDGET,
+# BOARD_GH_CACHE_SEC and the BOARD_QUOTA_ variables above, and the thresholds of its verdicts
+# below.
+
+# Names for sessions, on the board and in the report: lines "SESSION-ID-PREFIX<TAB>LABEL"
+# (a prefix of 6 characters or more; "#" comments). Without a line here a session is named by
+# the latest "Name: ..." line the human typed in it, else by its title.
+# "team-report.sh names" lists the live sessions with their ids.
+#REPORT_NAMES_FILE="$HOME/.config/agent-harness/session-names.tsv"
+
+# stale: a busy session that has written nothing for this many minutes.
+#REPORT_STALE_MIN=60
+
+# idle-burn: at least this many scheduled wakes in the window, and at least this percentage
+# of the window's calls in wakes that changed nothing.
+#REPORT_IDLE_WAKES=6
+#REPORT_IDLE_SHARE=80
+
+# spinning: at least this many calls in the window and nothing to show for them.
+#REPORT_SPIN_CALLS=150
+
+# A wake's reply is short under this many characters.
+#REPORT_SHORT_REPLY=300
+
+# Megabytes read from the end of one transcript; a window that reaches further is cut there.
+#REPORT_TAIL_MB=64
+
+# What counts as a call that writes: these tools, and a shell command that matches this
+# regular expression of python3 (default: git commit, push, merge, rebase ...; gh pr or issue
+# create, merge, comment ...; see the script).
+#REPORT_WRITE_TOOLS="Write Edit MultiEdit NotebookEdit"
+#REPORT_CHANGE_COMMANDS='\b(git|jj) +(commit|push)\b'
+
+# no output: a session that spent more than this many tokens in the window with no PR,
+# commit or milestone in it and no message from the human.
+#REPORT_NO_OUTPUT_TOKENS=20000000
+
+# Milestones: what each project counts as progress, from a command it supplies (the header of
+# dev/lib/team-report.sh has the whole contract). Lines "PROJECT-FOLDER-NAME<TAB>COMMAND"; the
+# command gets REPORT_SINCE_EPOCH, REPORT_UNTIL_EPOCH and REPORT_PROJECT_DIR and prints
+# "KEY<TAB>LABEL<TAB>COUNT[<TAB>DETAIL]" lines, KEY a session id prefix, a worktree path, a
+# branch or * for the project. Every project above with sessions must supply one, else the
+# report says NOT SUPPLIED. Counts come from records a program wrote (a results table, a
+# ledger, git, the tracker), never from what an agent said it did, and each label names a
+# thing a person could verify. Check a counter with: team-report.sh milestones --check
+#REPORT_MILESTONES="my-project	sh dev/count-milestones.sh"
+#REPORT_MILESTONES_TIMEOUT=20

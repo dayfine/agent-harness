@@ -9,9 +9,20 @@ tell from any one of them what is waiting. Two scripts answer that. Neither
 spends agent tokens.
 
 - **Pull: `dev/lib/status-board.sh`.** One screen: what needs the human, what
-  is running, where each PR stands. It reads files, `git` and `gh`.
+  is running, where each PR stands, and how fast the plan's usage windows are
+  being used. It reads files, `git` and `gh`.
 - **Push: `dev/lib/notify.sh`.** One message to the phone or the desktop,
   kept in an attention file that the board lists until it is resolved.
+
+`dev/lib/team-report.sh` is the stand-up over the last day: each session's
+goal, evidence, cost and a verdict; `--send` pushes its digest as `info`
+(on Discord a summary and a card per session).
+
+A session is shown under a name the human can recognize, on the board and in
+the report: the label that `session-names.tsv` (in `~/.config/agent-harness/`,
+lines `SESSION-ID-PREFIX<TAB>LABEL`) gives its id, else the latest `Name: ...`
+line the human typed in the session, else its title. `team-report.sh names`
+lists the live sessions with their ids, to fill the file from.
 
 Setup of the webhook, the phone and the hook: `docs/notify-setup.md`.
 
