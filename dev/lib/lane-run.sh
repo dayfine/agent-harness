@@ -13,6 +13,9 @@
 #       seconds, the human is told once (the run goes on). At the end the human is told how it
 #       went: CLI, lane, task file, duration, exit code, and the usage summary when the last
 #       lines of output hold one. FILE is the brief the run was given; it must exist.
+#       COMMAND's environment has LANE_RUN_NOTICES, a file of the harness notices this CLI and
+#       lane have not been given (session-notices.sh show), when there are any: a caller that
+#       builds a prompt puts the file's lines in front of it. Unset when there are none.
 #       Exit: COMMAND's own code; 124 on the time limit; 128+N on signal N; 3 when the slot did
 #       not come free within --wait seconds; 4 on a usage error.
 #   lane-run.sh list
@@ -232,6 +235,14 @@ _cmd_run() {
   LANE=$(_clean "$(_lane)")
   LOG=$LANE_RUN_STATE/logs/$ID.log
   : > "$LOG"
+  # What changed since this lane's last run (session-notices.sh): the command finds it in the
+  # file LANE_RUN_NOTICES names, to put in front of its prompt. Unset when there is nothing.
+  unset LANE_RUN_NOTICES
+  if [ -f "$HERE/session-notices.sh" ]; then
+    NOTICES=$LANE_RUN_STATE/logs/$ID.notices
+    sh "$HERE/session-notices.sh" show --as "lane-$CLI-$LANE" > "$NOTICES" 2>/dev/null || true
+    if [ -s "$NOTICES" ]; then LANE_RUN_NOTICES=$NOTICES; export LANE_RUN_NOTICES; else rm -f "$NOTICES"; fi
+  fi
   # The command's stdout and stderr each go through a tee into the one log, and on to this
   # script's own stdout and stderr, so a caller's redirections see what they saw before.
   FIFOS=$LANE_RUN_STATE/logs/$ID.pipes
