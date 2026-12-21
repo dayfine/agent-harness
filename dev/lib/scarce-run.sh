@@ -292,11 +292,18 @@ _ensure_ledger() {
 # shell that runs the trap when one of them ends would otherwise drop the
 # lock in the middle of the locked part. So the lock holds the real process
 # id, which a child started straight from this shell sees as its $PPID.
+# SCARCE_LOCK_TRACE=FILE appends one line per lock step, for a test to print.
+_ltrace() {
+  [ -z "${SCARCE_LOCK_TRACE:-}" ] || echo "$(date -u +%H:%M:%S) $$ $*" >> "$SCARCE_LOCK_TRACE"
+}
+
 _lock() {
   tries=0
   until mkdir "$SCARCE_LEDGER.lock" 2>/dev/null; do
     holder=$(cat "$SCARCE_LEDGER.lock/pid" 2>/dev/null || echo "")
+    _ltrace "wait holder='$holder'"
     if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      _ltrace "takeover from $holder"
       rm -rf "$SCARCE_LEDGER.lock"
       continue
     fi
@@ -306,12 +313,14 @@ _lock() {
   done
   sh -c 'echo "$PPID" > "$1"' sh "$SCARCE_LEDGER.lock/pid"
   LOCKED=1
+  _ltrace "locked pid=$(cat "$SCARCE_LEDGER.lock/pid" 2>/dev/null)"
 }
 
 _unlock() {
   [ -n "$LOCKED" ] || return 0
   # Not in a command substitution: the child's $PPID must be this process.
-  sh -c '[ "$(cat "$1" 2>/dev/null)" = "$PPID" ]' sh "$SCARCE_LEDGER.lock/pid" || return 0
+  sh -c '[ "$(cat "$1" 2>/dev/null)" = "$PPID" ]' sh "$SCARCE_LEDGER.lock/pid" || { _ltrace "unlock skipped: not the owner"; return 0; }
+  _ltrace "unlock"
   rm -rf "$SCARCE_LEDGER.lock"
   LOCKED=
 }

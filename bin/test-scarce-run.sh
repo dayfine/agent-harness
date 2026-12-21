@@ -355,7 +355,7 @@ HOLD
 for i in 1 2; do
   (
     rc=0
-    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
+    (cd "$D/repo" && env HOME="$T/home" SCARCE_RUN_CONF="$CONF" SCARCE_LOCK_TRACE="$D/lock.trace" "$SH" "$SR" run --target "cp-$i" --kind verification --resource bench -- sh "$D/hold.sh") > "$D/same.$i" 2>&1 || rc=$?
     echo "$rc" > "$D/same.rc.$i"
   ) &
 done
@@ -369,6 +369,7 @@ if [ "$SAME" != "0 3 " ]; then
   echo "    exit codes: $SAME"
   for i in 1 2; do sed "s/^/    launch $i: /" "$D/same.$i"; done
   sed "s/^/    ledger: /" "$LEDGER"
+  sed "s/^/    lock: /" "$D/lock.trace"
 fi
 
 echo "scarce-run: what the command started is stopped too"
