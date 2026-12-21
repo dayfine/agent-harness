@@ -72,6 +72,17 @@ has "another key gets them" "$(sn show --as lane-two --project alpha)" "Queue ru
 sn show >/dev/null 2>&1 && RC=0 || RC=$?
 is "show without --as is a usage error" "$RC" 4
 
+echo "session-notices: the hook, Antigravity dialect"
+agy() { printf '{"conversationId": "%s", "cwd": "%s", "hookEventName": "%s", "workspacePaths": []}' "$1" "$2" "${3:-PreInvocation}" | sn hook --cli agy; }
+OUT=$(agy c1 "$T/alpha")
+has "notices go out as an injected system message" \
+  "$(printf '%s' "$OUT" | python3 -c 'import json, sys; print(json.load(sys.stdin)["injectSteps"][0]["systemMessage"]["systemMessage"])')" 'Queue runs go through the "gate" now'
+is "the same conversation then gets an empty object" "$(agy c1 "$T/alpha")" "{}"
+is "an event that cannot carry context gets an empty object" "$(agy c2 "$T/alpha" PostToolUse)" "{}"
+is "Claude Code input in this dialect gets an empty object" "$(hook c3 "$T/alpha" | sn hook --cli agy)" "{}"
+sn hook --cli other </dev/null >/dev/null 2>&1 && RC=0 || RC=$?
+is "an unknown --cli is a usage error" "$RC" 4
+
 echo "session-notices: later notices and age"
 NOW=$((NOW + 600))
 sn post --project alpha "A second change" >/dev/null

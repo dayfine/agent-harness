@@ -16,12 +16,12 @@
 #       its tabs, newlines and control characters become spaces.
 #   session-notices.sh list [--project NAME]    the notices still in force, oldest first
 #   session-notices.sh show --as KEY [--project NAME]
-#       For an agent of any CLI, and for scripts that start one: print, as plain lines, the
+#       For an agent whose CLI has no hook mode here, and for scripts that start one: print, as plain lines, the
 #       notices in force for the project (default: that of the current directory) that KEY has
 #       not been shown, and mark them shown. KEY is any name the caller keeps using (a lane, a
 #       launcher's run id). Prints nothing when there is none.
-#   session-notices.sh hook
-#       Claude Code hook mode: reads the hook's JSON on stdin. For SessionStart,
+#   session-notices.sh hook [--cli claude|agy]
+#       Claude Code hook mode (the default): reads the hook's JSON on stdin. For SessionStart,
 #       UserPromptSubmit and PostToolUse it prints
 #         {"hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": TEXT}}
 #       where TEXT lists the notices for the project of the event's cwd (and "all") that are in
@@ -31,6 +31,14 @@
 #       Settings (~/.claude/settings.json, the script's full path):
 #         "PostToolUse":  [{ "hooks": [{ "type": "command", "command": "sh /path/session-notices.sh hook" }] }],
 #         "SessionStart": [{ "hooks": [{ "type": "command", "command": "sh /path/session-notices.sh hook" }] }]
+#
+#       --cli agy: Antigravity's dialect, written from its documentation and not yet run
+#       against it (docs/verify-antigravity.md, step 4). Input fields hookEventName,
+#       conversationId and cwd; for SessionStart and PreInvocation it prints
+#         {"injectSteps": [{"systemMessage": {"systemMessage": TEXT}}]}
+#       and {} when there is nothing, since Antigravity counts empty output as a failed hook.
+#       Settings (.agents/hooks.json of a project, or ~/.gemini/config/hooks.json):
+#         {"harness-notices": {"PreInvocation": [{"type": "command", "command": "sh /path/session-notices.sh hook --cli agy", "timeout": 5}]}}
 #
 # Files (NOTICES_DIR, default ${XDG_STATE_HOME:-~/.local/state}/agent-harness/notices, mode 700):
 #   <project>.tsv   lines EPOCH<TAB>TEXT, append-only
@@ -53,7 +61,7 @@ MAX_DAYS=${NOTICES_MAX_DAYS:-7}
 MAX_CHARS=${NOTICES_MAX_CHARS:-500}
 MAX_LINES=${NOTICES_MAX_LINES:-10}
 
-_usage() { echo "usage: session-notices.sh post [--project NAME|all] TEXT... | list [--project NAME] | show --as KEY [--project NAME] | hook" >&2; exit 4; }
+_usage() { echo "usage: session-notices.sh post [--project NAME|all] TEXT... | list [--project NAME] | show --as KEY [--project NAME] | hook [--cli claude|agy]" >&2; exit 4; }
 _now() { if [ -n "${NOTICES_NOW:-}" ]; then echo "$NOTICES_NOW"; else date +%s; fi; }
 
 # The folder name of the main clone of the repo that holds DIR ("" outside a repo).
@@ -136,27 +144,40 @@ _show() {
 # One JSON string value from the hook's input (flat keys only; enough for ids, names and paths).
 _field() { printf '%s' "$INPUT" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p' | head -1; }
 
+# Each CLI's hook dialect: the names of its event, session and folder fields, the events that
+# may carry context to the model, and what "nothing to say" looks like on stdout.
 _hook() {
-  ls "$DIR"/*.tsv >/dev/null 2>&1 || exit 0
+  cli=claude
+  [ "${1:-}" = --cli ] && { [ $# -ge 2 ] || _usage; cli=$2; }
+  case $cli in
+    claude) f_event=hook_event_name; f_session=session_id; events="SessionStart UserPromptSubmit PostToolUse"; none="" ;;
+    agy) f_event=hookEventName; f_session=conversationId; events="SessionStart PreInvocation"; none="{}" ;;
+    *) _usage ;;
+  esac
+  _none() { [ -z "$none" ] || printf '%s\n' "$none"; exit 0; }
+  ls "$DIR"/*.tsv >/dev/null 2>&1 || _none
   INPUT=$(cat | tr '\n' ' ')
-  event=$(_field hook_event_name)
-  case $event in SessionStart|UserPromptSubmit|PostToolUse) ;; *) exit 0 ;; esac
-  session=$(_safe_name "$(_field session_id)")
-  [ -n "$session" ] || exit 0
+  event=$(_field "$f_event")
+  case " $events " in *" $event "*) ;; *) _none ;; esac
+  session=$(_safe_name "$(_field "$f_session")")
+  [ -n "$session" ] || _none
   mark=$DIR/seen/$session
   if [ -f "$mark" ] && [ -z "$(find "$DIR" -maxdepth 1 -name '*.tsv' -newer "$mark" 2>/dev/null | head -1)" ]; then
-    exit 0
+    _none
   fi
   cwd=$(_field cwd)
   project=""
   [ -d "$cwd" ] && project=$(_project_of "$cwd")
   found=$(_unseen "$session" "$project")
-  [ -n "$found" ] || exit 0
+  [ -n "$found" ] || _none
   body=$(printf '%s\n' "$found" | while IFS='	' read -r at text; do
     printf -- '- %s: %s\\n' "$(_stamp "$at")" "$(printf '%s' "$text" | sed 's/\\/\\\\/g; s/"/\\"/g')"
   done)
   head="Harness notices for ${project:-this machine}: what changed in the rules or tools since this session last checked, posted on this machine by the human or a harness script. They state facts; the rule files they name are the authority. Given once; keep what applies in your own notes.\\n"
-  printf '{"hookSpecificOutput": {"hookEventName": "%s", "additionalContext": "%s%s"}}\n' "$event" "$head" "$body"
+  case $cli in
+    agy) printf '{"injectSteps": [{"systemMessage": {"systemMessage": "%s%s"}}]}\n' "$head" "$body" ;;
+    *) printf '{"hookSpecificOutput": {"hookEventName": "%s", "additionalContext": "%s%s"}}\n' "$event" "$head" "$body" ;;
+  esac
 }
 
 [ $# -ge 1 ] || _usage
@@ -165,6 +186,6 @@ case $cmd in
   post) _post "$@" ;;
   list) _list "$@" ;;
   show) _show "$@" ;;
-  hook) _hook ;;
+  hook) _hook "$@" ;;
   *) _usage ;;
 esac
