@@ -1706,21 +1706,35 @@ def as_names(team):
                      for report in sorted(team["reports"], key=lambda r: (r["row"]["home"], r["name"])))
 
 
-def send(team):
+def last_human(team):
+    """When the human last wrote to any session of the report; None when never in the window."""
+    times = [report["did"].last_human for report in team["reports"] if report["did"].last_human is not None]
+    return max(times) if times else None
+
+
+def send(team, away=None):
     """Post the digest through notify.sh: the Discord message as a file, the line on stdin.
-    What notify.sh answered, as lines."""
+    What notify.sh answered, as lines. With away (hours): nothing is sent when the human wrote
+    to a session within that long, and at most one such digest goes out per that long."""
     notify = os.environ.get("TEAM_REPORT_NOTIFY") or ""
     if not os.path.isfile(notify):
         return ["team-report: not sent, no notify.sh beside this script"]
     half = "am" if time.localtime(team["now"]).tm_hour < 12 else "pm"
     key = "team-report-%s-%s" % (time.strftime("%Y-%m-%d", time.localtime(team["now"])), half)
+    quiet = []
+    if away is not None:
+        wrote = last_human(team)
+        if wrote is not None and team["now"] - wrote < away * 3600:
+            return ["team-report: not sent, you wrote to a session %.1f h ago (--if-away %g)"
+                    % (max(0.0, team["now"] - wrote) / 3600, away)]
+        key, quiet = "team-report-away", ["--quiet-min", str(max(1, int(away * 60) - 5))]
     body = None
     try:
         handle, body = tempfile.mkstemp(prefix="team-report.", suffix=".json")
         with os.fdopen(handle, "w", encoding="utf-8") as f:
             json.dump(as_embeds(team), f)
-        done = subprocess.run(["sh", notify, "send", "--kind", "info", "--project", "team", "--key", key,
-                               "--discord-json", body, "-"],
+        done = subprocess.run(["sh", notify, "send", "--kind", "info", "--project", "team", "--key", key] + quiet
+                              + ["--discord-json", body, "-"],
                               input=as_digest(team).encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -1746,6 +1760,8 @@ def main():
     parser.add_argument("--format", choices=("text", "markdown", "digest"), default="text",
                         help="text (default), markdown (the full report), digest (one line; what --send posts)")
     parser.add_argument("--send", action="store_true", help="also post the digest through notify.sh")
+    parser.add_argument("--if-away", type=float, metavar="N",
+                        help="with --send: only when you wrote to no session in the last N hours, once per N hours")
     parser.add_argument("--show-json", action="store_true",
                         help="with --format digest: print the Discord message as JSON, the line on stderr")
     parser.add_argument("--all", action="store_true", help="also sessions that ended but wrote within the window")
@@ -1756,6 +1772,8 @@ def main():
         parser.error("--hours needs a number above 0")
     if opts.show_json and opts.format != "digest":
         parser.error("--show-json goes with --format digest")
+    if opts.if_away is not None and not (opts.send and 0 < opts.if_away <= opts.hours):
+        parser.error("--if-away goes with --send and needs a number above 0, at most --hours")
     if opts.command and (opts.send or opts.show_json):
         parser.error("names sends nothing")
     opts.no_gh = opts.no_gh or bool(opts.command)
@@ -1773,7 +1791,7 @@ def main():
     else:
         print({"markdown": as_markdown, "digest": as_digest}[opts.format](team))
     if opts.send:
-        print("\n".join(send(team)))
+        print("\n".join(send(team, opts.if_away)))
     return 0
 
 
