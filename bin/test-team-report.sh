@@ -297,14 +297,14 @@ t.write()
 with open(t.path[:-len(".jsonl")] + ".meta.json", "w") as f:
     json.dump({"agentType": "general-purpose", "description": "draw the chart"}, f)
 
-# active: calls, nothing to show yet. The goal is the CLI's own record of a /goal command.
+# no evidence: calls, and no commit, PR or milestone to show. The goal is the CLI's own record of a /goal command.
 t = Transcript("active01-aaaa", BETA)
 t.user(900, "<command-name>/goal</command-name>\n<command-message>goal</command-message>\n"
        "<command-args>Read the sheet in %s/sheets</command-args>" % HOME, rowSource="local")
 t.call(890, tools=[READ]).result(880).call(870, tools=[READ])
 t.write()
 
-# quiet: alive, last written three days ago
+# idle: alive and idle, last written three days ago
 t = Transcript("quiet001-qqqq", BETA)
 t.human(260000, "Tidy the docs.").call(259900, "Goal: Keep the docs tidy\nNothing else is open.").end(259900)
 t.write()
@@ -466,7 +466,7 @@ report
 is "exit 0" "$RC" 0
 is "nothing on stderr" "$ERR" ""
 has "time, window and the live sessions" "$OUT" "TEAM REPORT   2026-01-12 12:00 UTC   last 24h   11 session(s)"
-has "counts by verdict" "$OUT" "verdicts  2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet"
+has "counts by verdict" "$OUT" "verdicts  2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 no evidence, 1 idle"
 has "the budget is a header line, not a verdict" "$OUT" "context   1 of 11 sessions over 150k"
 has "total calls and volume" "$OUT" "cost      64 calls, 7.1M tokens (input side + output; a cache read counts in full)"
 has "the largest waste is named" "$OUT" "waste     beta · nightly check: 5.1M tokens (71.6 % of the window) in 8 scheduled wakes that"
@@ -474,11 +474,11 @@ if [ "$(row 'WAITING ON YOU   alpha · login form')" -lt "$(row 'STALE   beta ·
   && [ "$(row 'STALE   beta · long job')" -lt "$(row 'IDLE-BURN   beta · nightly check')" ] \
   && [ "$(row 'IDLE-BURN   beta · nightly check')" -lt "$(row 'SPINNING   beta · log reader')" ] \
   && [ "$(row 'SPINNING   beta · log reader')" -lt "$(row 'ON TRACK   alpha · report writer')" ] \
-  && [ "$(row 'ON TRACK   alpha · report writer')" -lt "$(row 'ACTIVE   beta · batch job')" ] \
-  && [ "$(row 'ACTIVE   beta · batch job')" -lt "$(row 'QUIET   beta · docs tidy')" ]; then
-  ok "needs-you first, then stale, idle-burn and spinning, then on track, active, quiet"
+  && [ "$(row 'ON TRACK   alpha · report writer')" -lt "$(row 'NO EVIDENCE   beta · batch job')" ] \
+  && [ "$(row 'NO EVIDENCE   beta · batch job')" -lt "$(row 'IDLE   beta · docs tidy')" ]; then
+  ok "needs-you first, then stale, idle-burn and spinning, then on track, no evidence, idle"
 else bad "order" "$OUT"; fi
-if [ "$(row 'ACTIVE   beta · batch job')" -lt "$(row 'ACTIVE   beta · sheet reader')" ] \
+if [ "$(row 'NO EVIDENCE   beta · batch job')" -lt "$(row 'NO EVIDENCE   beta · sheet reader')" ] \
   && [ "$(row 'SPINNING   beta · log reader')" -lt "$(row 'SPINNING   alpha · bench runner')" ]; then
   ok "within a verdict, the larger volume first"; else bad "order by volume" "$OUT"; fi
 is "no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wider 100)" 0
@@ -534,7 +534,7 @@ has "the goal from the CLI's check-in" "$B" "goal      Find the slow query [goal
 has "a goal check-in is a wake, not a message from the human" "$B" "1 message from you; subagents"
 has "and it changed nothing" "$B" "1 wake with 4% of the calls: 1 changed nothing, 1 of those a look and a short reply"
 
-echo "team-report: on track, active, quiet"
+echo "team-report: on track, no evidence, idle"
 B=$(block "report writer")
 has "what it has to show" "$B" "why       1 commit, 1 PR merged, 1 PR opened, 1 PR linked, 2 runs passed, 3 calls that write"
 has "the goal from the human's first message" "$B" "goal      Write the weekly report [the human's Goal: line]"
@@ -549,17 +549,17 @@ has "PRs: the latest first, state and checks; a number that is no PR" "$B" "PRs 
 has "calls and volume with the subagent's, context now and peak, compactions" "$B" \
   "cost      6 calls, 346k tokens (2 calls, 82k in subagents); context 60k now, 120k peak; 1 compaction; no wakes"
 B=$(block "sheet reader")
-has "calls and nothing to show yet" "$B" "why       2 calls, nothing to show yet"
+has "calls and no commit, PR or milestone: no evidence" "$B" "why       2 calls, but no commit, PR opened or merged, or milestone in the window"
 has "the goal from the CLI's record of /goal, home folder masked" "$B" "goal      Read the sheet in ~/sheets [/goal]"
 B=$(block "docs tidy")
-has "alive with nothing in the window" "$B" "why       nothing in the window"
+has "idle, with no call in the window: idle, not stale or quiet" "$B" "why       idle for 3d00h, no call in the window"
 has "where it stands comes from its last lines" "$B" "goal      Keep the docs tidy [its own Goal: line]"
 has "and its last message" "$B" "last said 3d00h ago: Goal: Keep the docs tidy Nothing else is open."
 has "no cost" "$B" "cost      0 calls, 0 tokens; context 40k now, ? peak; no wakes"
 
 echo "team-report: an older CLI"
 B=$(block "old00001")
-has "a registry entry with nothing but a pid, named by its id" "$B" "ACTIVE   old00001"
+has "a registry entry with nothing but a pid, named by its id" "$B" "NO EVIDENCE   old00001"
 has "no status, no up-time" "$B" "state     session, status unknown, last write 10m ago"
 has "lines with no ids are a call each" "$B" "cost      2 calls, 82k tokens"
 has "a plain user line is the human" "$B" "0 turns; 1 message from you"
@@ -596,8 +596,8 @@ has "a session that asked before the window is still waiting" "$(block "login fo
 report --all
 has "--all adds sessions that ended inside the window" "$OUT" "13 session(s)"
 has "a session whose process is gone, by its title" "$(block "Typo fixer")" "state     session, ended 1h00m ago; beta -"
-has "judged like the others" "$OUT" "ON TRACK   beta · Typo fixer"
-has "a session with no registry entry, by its title" "$OUT" "ACTIVE   beta · Gone without a trace"
+has "judged like the others: an edit is no evidence" "$OUT" "NO EVIDENCE   beta · Typo fixer"
+has "a session with no registry entry, by its title" "$OUT" "NO EVIDENCE   beta · Gone without a trace"
 hasnt "a session last written before the window is not listed" "$OUT" "Long past"
 
 echo "team-report: gh"
@@ -624,7 +624,7 @@ is "and calls nothing" "$(calls)" "$before"
 
 echo "team-report: config"
 run TEAM_REPORT_NOW="$NOW" REPORT_SPIN_CALLS=30 sh "$R" --config="$T/board.conf" --no-gh
-has "the environment wins over the config file" "$OUT" "ACTIVE   beta · log reader"
+has "the environment wins over the config file" "$OUT" "NO EVIDENCE   beta · log reader"
 run TEAM_REPORT_NOW="$NOW" STATUS_BOARD_CONF="$T/board.conf" REPORT_STALE_MIN=180 REPORT_IDLE_WAKES=9 BOARD_CONTEXT_BUDGET=400000 sh "$R" --no-gh
 hasnt "REPORT_STALE_MIN moves the stale rule" "$OUT" "STALE"
 hasnt "REPORT_IDLE_WAKES moves the idle-burn rule" "$OUT" "IDLE-BURN"
@@ -634,7 +634,7 @@ run TEAM_REPORT_NOW="$NOW" REPORT_IDLE_SHARE=101 REPORT_SHORT_REPLY=5 sh "$R" --
 hasnt "REPORT_IDLE_SHARE moves the idle-burn rule" "$OUT" "IDLE-BURN"
 has "REPORT_SHORT_REPLY is the length of a short reply" "$(block "nightly check")" "8 changed nothing, 0 of those a look and a short reply"
 run TEAM_REPORT_NOW="$NOW" REPORT_WRITE_TOOLS="Read" sh "$R" --config "$T/board.conf" --no-gh
-has "REPORT_WRITE_TOOLS names the tools that write" "$OUT" "ON TRACK   beta · log reader"
+has "REPORT_WRITE_TOOLS names the tools that write" "$(block "log reader")" "why       25 calls, 24 calls that write, but no commit"
 run TEAM_REPORT_NOW="$NOW" REPORT_CHANGE_COMMANDS='git' sh "$R" --config "$T/board.conf" --no-gh
 has "REPORT_CHANGE_COMMANDS names the shell commands that write" "$(block "report writer")" "; 4 calls that write;"
 run TEAM_REPORT_NOW="$NOW" XDG_STATE_HOME="$T/empty-state" sh "$R" --no-gh
@@ -692,7 +692,7 @@ is "long labels: no line is wider than 100 columns" "$(printf '%s\n' "$OUT" | wi
 has "a long label goes on to a second line" "$OUT" "beta · a long made-up    WAITING ON YOU"
 has "and is cut only there" "$OUT" "title 0 a long made-u.."
 run TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh --all
-has "calls that write make it on track, though it delivered nothing" "$OUT" "beta · Typo fixer        ON TRACK           82k       2     40k       0       0        ?  -"
+has "calls that write do not make it on track when it delivered nothing" "$OUT" "beta · Typo fixer        NO EVIDENCE        82k       2     40k       0       0        ?  -"
 on_terminal TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh > "$T/tty.out"
 if grep -q "$(printf '\033\\[33mWAITING ON YOU\033\\[0m')" "$T/tty.out"; then ok "on a terminal the verdict is coloured"; else bad "colour" "no amber verdict"; fi
 on_terminal NO_COLOR=1 TEAM_REPORT_NOW="$NOW" sh "$R" --config "$T/board.conf" --no-gh > "$T/tty.out"
@@ -700,11 +700,13 @@ if grep -q "$(printf '\033')" "$T/tty.out"; then bad "NO_COLOR" "colour in the o
 has "and the table is still there" "$(cat "$T/tty.out")" "SESSION "
 
 echo "team-report: labels"
-# nteam QUOTA-LOG [option...]: the report on the team of the labels
+# nteam QUOTA-LOG [option...]: the report on the team of the labels, where a counter gives each
+# session in beta a milestone (the one in alpha-side has a commit): no session needs attention
 nteam() {
   log=$1
   shift
   run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-names" BOARD_TRANSCRIPTS_DIR="$T/tr-names" BOARD_QUOTA_LOG="$log" \
+    BOARD_PROJECTS="$T/beta" REPORT_MILESTONES="beta${TAB}printf '%s\\tread\\t1\\n' '$T/beta'" \
     sh "$R" --config "$T/board.conf" --no-gh "$@"
 }
 names() { run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-names" BOARD_TRANSCRIPTS_DIR="$T/tr-names" "$@" sh "$R" names --config "$T/board.conf"; }
@@ -740,7 +742,7 @@ names
 is "a name typed since the last run is read" "$(printf '%s\n' "$OUT" | grep '^aaaa0001' | cut -f 2)" "beta · third name"
 run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-names" BOARD_TRANSCRIPTS_DIR="$T/tr-names" REPORT_NAMES_FILE="$T/names.tsv" \
   sh "$R" --config "$T/board.conf" --no-gh
-has "the report's blocks carry the labels" "$OUT" "ACTIVE   beta · the longer prefix"
+has "the report's blocks carry the labels" "$OUT" "NO EVIDENCE   beta · the longer prefix"
 has "and its table" "$OUT" "beta · third name "
 report names --send; is "names with --send is a usage error" "$RC" 4
 
@@ -748,7 +750,7 @@ echo "team-report: digest"
 report --format digest
 is "digest exits 0" "$RC" 0
 is "the digest is one line: date, sessions, calls, tokens, verdicts" "$OUT" \
-  "team report Mon 2026-01-12, last 24h: 11 sessions, 64 calls, 7.1M tokens; 2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; context 1 of 11 sessions over 150k"
+  "team report Mon 2026-01-12, last 24h: 11 sessions, 64 calls, 7.1M tokens; 2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 no evidence, 1 idle; context 1 of 11 sessions over 150k"
 report --show-json; is "--show-json without the digest format is a usage error" "$RC" 4
 
 echo "team-report: the Discord message"
@@ -767,7 +769,7 @@ is "it parses, and has embeds and no mentions" "$(emb 'sorted(d)')" "['allowed_m
 is "nobody is pinged" "$(emb 'd["allowed_mentions"]')" "{'parse': []}"
 is "the summary's title" "$(emb 'E[0]["title"]')" "Team report · Mon 2026-01-12 · last 24h"
 is "its description: the counts, the numbers in bold" "$(emb 'E[0]["description"]')" \
-  "**2** waiting on you · **1** stale · **1** idle-burn · **2** spinning · **1** on track · **3** active · **1** quiet
+  "**2** waiting on you · **1** stale · **1** idle-burn · **2** spinning · **1** on track · **3** no evidence · **1** idle
 context: **1** of 11 sessions over 150k"
 is "its fields" "$(emb 'fields(E[0])')" "{'Sessions': '**11**', 'Calls': '**64**', 'Tokens': '**7.1M**', 'Waste': '**5.1M** · 72.1 %'}"
 is "its fields sit side by side" "$(emb 'all(f["inline"] for f in E[0]["fields"])')" True
@@ -776,7 +778,7 @@ is "no kind and project in front" "$(emb '"[info]" in json.dumps(d)')" False
 is "sessions: who waits on you, spinning, stale, idle-burn, on track, active; the rest in the last embed" \
   "$(emb '" | ".join(e["title"] for e in E[1:])')" \
   "alpha · login form | beta · schema review | beta · log reader | alpha · bench runner | beta · long job | beta · nightly check | alpha · report writer | beta · batch job | 2 more · 1 quiet"
-is "colours by verdict" "$(emb '[e["color"] for e in E[1:]]')" "[$AMBER, $AMBER, $RED, $RED, $RED, $RED, $GREEN, $GREEN, $GREY]"
+is "colours by verdict" "$(emb '[e["color"] for e in E[1:]]')" "[$AMBER, $AMBER, $RED, $RED, $RED, $RED, $GREEN, $AMBER, $GREY]"
 is "a session with a Remote Control page: its title links there" "$(emb 'E[1].get("url")')" "https://claude.ai/code/session_MadeUp0001"
 is "an id that is not one gives no link" "$(emb '[e.get("url") for e in E[2:]]')" "[None, None, None, None, None, None, None, None]"
 is "a session's description is its goal" "$(emb 'E[1]["description"]')" "Ship the login form"
@@ -790,7 +792,7 @@ is "nothing delivered" "$(emb 'fields(E[6])["PRs"] + " " + fields(E[6])["Commits
 is "the peak when it differs" "$(emb 'fields(E[7])["Context"]')" "**60k** · peak 120k"
 is "no Needs you field when nothing is asked" "$(emb '"Needs you" in fields(E[7])')" False
 is "the last embed: who got no embed, with the verdict, then the quiet" "$(emb 'E[-1]["description"].split("\n")')" \
-  "['beta · sheet reader: **ACTIVE**', 'old00001: **ACTIVE**', 'beta · docs tidy: quiet']"
+  "['beta · sheet reader: **NO EVIDENCE**', 'old00001: **NO EVIDENCE**', 'beta · docs tidy: idle']"
 is "at most 10 embeds" "$(emb 'len(E)')" 10
 # Twelve sessions that all wait, with long labels, goals and needs, and two quiet ones.
 show run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-wide" BOARD_TRANSCRIPTS_DIR="$T/tr-wide" sh "$R" --config "$T/board.conf" --no-gh
@@ -884,7 +886,7 @@ quota_log() {
     { printf "%d\t%s\t%s\t%s\t%s\n", now - $1, pct($2), at($3), pct($4), at($5) }' >> "$log"
 }
 WEEK="week 21% used, 5% elapsed, pace 2.5%/h (last hour 4.0%/h): out in ~32h, 5d before reset"
-COUNTS="2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 active, 1 quiet; context 1 of 11 sessions over 150k"
+COUNTS="2 waiting on you, 1 stale, 1 idle-burn, 2 spinning, 1 on track, 3 no evidence, 1 idle; context 1 of 11 sessions over 150k"
 quota_log "$T/state/agent-harness/quota-log.tsv" "3600 - - 17 574560" "1800 - - 19 574560" "0 - - 21 574560"
 report
 is "text: the board's line under the title, from the log at its default path" "$(printf '%s\n' "$OUT" | sed -n 2p)" "QUOTA $WEEK  FAST"
@@ -936,9 +938,11 @@ folder = os.path.join(T, "tr-moved", "-p-beta")
 os.makedirs(folder, exist_ok=True)
 
 
-def transcript(session, began, written, title=None, cwd=T + "/beta", then=None):
+def transcript(session, began, written, title=None, cwd=T + "/beta", then=None, came_from=None):
     stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
-    lines = [{"type": "user", "timestamp": stamp(began), "cwd": cwd, "sessionId": session,
+    lines = [{"type": "derived-from", "sessionId": session, "v": 1,
+              "sessions": [{"id": came_from, "type": "made-up", "via": "clear"}]}] if came_from else []
+    lines += [{"type": "user", "timestamp": stamp(began), "cwd": cwd, "sessionId": session,
               "message": {"role": "user", "content": "A made-up prompt."}}]
     if title:
         lines.append({"type": "ai-title", "aiTitle": title, "sessionId": session})
@@ -970,7 +974,9 @@ transcript("movd0040-gggg", 9000, 7000, "Old after bookkeeping")
 with open(os.path.join(folder, "movd0040-gggg.jsonl"), "a") as f:
     f.write(json.dumps({"type": "bridge-session", "sessionId": "movd0040-gggg"}) + "\n")
 os.utime(os.path.join(folder, "movd0040-gggg.jsonl"), (NOW - 30, NOW - 30))
-transcript("movd0041-gggg", 6000, 45, "New after bookkeeping")
+# The newer one names the old one as where it came from, so the busy and silent movd0010 and
+# this entry do not both want it.
+transcript("movd0041-gggg", 6000, 45, "New after bookkeeping", came_from="movd0040-gggg")
 EOF
 mkdir -p "$T/sessions-moved"
 # moved_entry <file> <session> <kind> <status> <seconds since its last update> [<data after the JSON>]
@@ -1008,6 +1014,93 @@ has "seven entries, six sessions" "$(printf '%s\n' "$OUT" | head -1)" "6 session
 run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
   REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
 has "the board resolves them the same way" "$OUT" "was movd0010"
+
+# A process that went on in new sessions (two clears) while its registry entry kept the first
+# id: each new transcript names the one before it in a derived-from record. The last one's
+# newest line with a time is 17 h old (the process then only appended lines with none), so
+# only that record finds it. Two silent entries one orphan could belong to get none of it, and
+# a newer subagent transcript is no session to move to.
+python3 - "$T" "$NOW" <<'EOF'
+import json, os, sys, time
+T, NOW = sys.argv[1], int(sys.argv[2])
+stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+
+
+def transcript(session, folder, cwd, calls, written, came_from=None, title=None, agent=None, then=None):
+    lines = [{"type": "derived-from", "sessionId": session, "v": 1,
+              "sessions": [{"id": came_from, "type": "made-up", "via": "clear"},
+                           {"id": session, "type": "made-up", "via": "compact"}]}] if came_from else []
+    if title:
+        lines.append({"type": "ai-title", "aiTitle": title, "sessionId": session})
+    for i, ago in enumerate(calls):
+        lines.append({"type": "user", "timestamp": stamp(ago + 60), "cwd": cwd, "sessionId": session,
+                      "uuid": "u-%s-%d" % (session, i), "origin": {"kind": "human"}, "turnOrigin": "human",
+                      "message": {"role": "user", "content": "A made-up prompt."}})
+        lines.append({"type": "assistant", "timestamp": stamp(ago), "cwd": cwd, "sessionId": session,
+                      "uuid": "a-%s-%d" % (session, i),
+                      "message": {"id": "m-%s-%d" % (session, i), "role": "assistant", "stop_reason": "end_turn",
+                                  "content": [{"type": "text", "text": "Made up."}],
+                                  "usage": {"input_tokens": 1000, "output_tokens": 10}}})
+    if then:
+        lines.append({"type": "continued-in", "timestamp": stamp(calls[-1]), "sessionId": session,
+                      "continuedInSessionId": then})
+    lines.append({"type": "made-up-bookkeeping", "sessionId": session})     # no time
+    base = os.path.join(T, "tr-succ", folder)
+    path = os.path.join(base, session, "subagents", "agent-%s.jsonl" % agent) if agent else os.path.join(base, session + ".jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("".join(json.dumps(line) + "\n" for line in lines))
+    os.utime(path, (NOW - written, NOW - written))
+
+
+beta, side = T + "/beta", T + "/alpha-side"
+transcript("succ0001-ssss", "-p-beta", beta, [360000], 360000, title="First of three")
+transcript("succ0002-ssss", "-p-beta", beta, [72000], 72000, came_from="succ0001-ssss")
+transcript("succ0003-ssss", "-p-beta", beta, [61200], 2400, came_from="succ0002-ssss", title="Third of three")
+transcript("twin0001-tttt", "-p-twins", T + "/twins", [7000], 7000)
+transcript("twin0002-tttt", "-p-twins", T + "/twins", [7000], 7000)
+transcript("twin0009-tttt", "-p-twins", T + "/twins", [5000, 60], 60, title="Whose is it")
+transcript("subw0001-wwww", "-p-alpha-side", side, [7000], 7000)
+transcript("subw0009-wwww", "-p-alpha-side", side, [60], 60, agent="x1")
+# a continued-in record, then a derived-from one; and a successor with a live entry of its own
+transcript("cont0001-cccc", "-p-cont", T + "/cont", [9000], 9000, then="cont0002-cccc")
+transcript("cont0002-cccc", "-p-cont", T + "/cont", [8000], 8000)
+transcript("cont0003-cccc", "-p-cont", T + "/cont", [7000, 100], 100, came_from="cont0002-cccc", title="After both")
+transcript("live0001-llll", "-p-live", T + "/live", [9000], 9000)
+transcript("live0002-llll", "-p-live", T + "/live", [100], 100, came_from="live0001-llll", title="Its own entry")
+EOF
+mkdir -p "$T/sessions-succ"
+# succ_entry <file> <session> <cwd> <seconds since its last update>
+succ_entry() {
+  printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "kind": "interactive", "status": "busy", "updatedAt": %s, "statusUpdatedAt": %s}\n' \
+    "$$" "$2" "$3" "$(( (NOW - $4) * 1000 ))" "$(( (NOW - $4) * 1000 ))" > "$T/sessions-succ/$1.json"
+}
+succ_entry a succ0001-ssss "$T/beta" 360000
+succ_entry b twin0001-tttt "$T/twins" 7000
+succ_entry c twin0002-tttt "$T/twins" 7000
+succ_entry d subw0001-wwww "$T/alpha-side" 7000
+succ_entry e cont0001-cccc "$T/cont" 9000
+succ_entry f live0001-llll "$T/live" 9000
+succ_entry g live0002-llll "$T/live" 60
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-succ" BOARD_TRANSCRIPTS_DIR="$T/tr-succ" sh "$R" --config "$T/board.conf" --no-gh
+B=$(block "Third of three")
+has "derived-from records are followed to the newest successor" "$B" "was succ0001"
+hasnt "so it is not stale" "$B" "STALE"
+has "its last write is the successor's" "$B" "last write 40m ago"
+has "the calls of the sessions it went through in the window count too" "$B" "cost      2 calls,"
+hasnt "and the middle one is no session of its own" "$OUT" "succ0002"
+is "two entries one orphan could belong to: both stay" "$(printf '%s\n' "$OUT" | grep -c '^STALE   twins · twin000[12]')" 2
+has "and a note says so" "$OUT" "note      transcript twin0009 may hold 2 live sessions (twin0001, twin0002); given to none"
+hasnt "the orphan is no session" "$OUT" "Whose is it"
+has "a newer subagent transcript is not where a session went on" "$OUT" "STALE   alpha · subw0001"
+hasnt "and it names no was" "$(block "subw0001")" "was "
+run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-succ" BOARD_TRANSCRIPTS_DIR="$T/tr-succ" \
+  sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
+has "the board follows derived-from records too" "$OUT" "was succ0001"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-succ" BOARD_TRANSCRIPTS_DIR="$T/tr-succ" sh "$R" --config "$T/board.conf" --no-gh
+has "a continued-in record, then a derived-from one" "$(block "After both")" "was cont0001"
+is "an entry that comes to a session with a live entry of its own is one row" "$(printf '%s\n' "$OUT" | grep -c '^[A-Z][A-Z -]*   live · Its own entry')" 1
+has "and that entry's state is kept, with the other pid" "$(block "Its own entry")" "state     interactive, busy 1m"
 
 # ---- milestones: what each project counts ----
 echo "team-report: milestones"
@@ -1093,6 +1186,7 @@ ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" --config "$T/bo
 B=$(block "msaa0001")
 has "its own Milestone: label first, though it did not move" "$B" "milestones: 0 caught · 2 badges (b1, b2)"
 has "and the verdict note says so" "$B" "why       2 milestones; its milestone “caught” did not move"
+has "a milestone and no commit or PR: on track" "$B" "ON TRACK   beta · msaa0001"
 has "tokens, no PR, commit or milestone, no message from the human: NO OUTPUT" "$OUT" "NO OUTPUT   beta · msbb0002"
 has "with its reason" "$(block "msbb0002")" "why       900k tokens in the window and no PR, commit or milestone, and no message from you"
 has "the project's count over the window" "$OUT" "Project milestones: beta: 1 caught"
@@ -1100,6 +1194,13 @@ show ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" --config "
 is "no output is amber" "$(emb '[e["color"] for e in E[1:] if e["title"].endswith("msbb0002")]')" "[$AMBER]"
 ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" REPORT_NO_OUTPUT_TOKENS=1000000 sh "$R" --config "$T/board.conf" --no-gh
 hasnt "under REPORT_NO_OUTPUT_TOKENS it is not" "$OUT" "NO OUTPUT"
+has "but it has no evidence, and says so" "$(block "msbb0002")" "why       1 call, but no commit, PR opened or merged, or milestone in the window"
+ms REPORT_NO_OUTPUT_TOKENS=1000000 sh "$R" --config "$T/board.conf" --no-gh
+has "no evidence names milestones the project does not supply" "$(block "msbb0002")" "in the window; milestones NOT SUPPLIED"
+show ms REPORT_NO_OUTPUT_TOKENS=1000000 REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" --config "$T/board.conf" --no-gh
+is "no evidence is amber" "$(emb '[e["color"] for e in E[1:] if e["title"].endswith("msbb0002")]')" "[$AMBER]"
+is "and so is the summary, with no other session to flag" "$(emb 'E[0]["color"]')" "$AMBER"
+has "the summary counts it apart" "$(emb 'E[0]["description"]')" "**1** on track · **1** no evidence"
 
 echo "team-report: milestones --check"
 ms REPORT_MILESTONES="beta${TAB}sh $T/bin/count-good.sh" sh "$R" milestones --check --config "$T/board.conf"
@@ -1151,6 +1252,75 @@ printf '%s\n' "MILESTONES_CMD=sh $T/bin/count-good.sh" 'LANE=a | x | y | caught 
 ms sh "$R" milestones --check --config "$T/board.conf"
 has "two lanes of one name" "$OUT" "  FAIL  lane names    a is there twice"
 rm -f "$T/beta/dev/harness-contract.conf"
+
+echo "team-report: lane: keys"
+# alpha's contract declares three lanes: two share a branch pattern, one is matched by its
+# worktree's folder name. The counter prints a row for each and one for a lane it lacks.
+printf '%s\n' 'LANE=login | feature/* | Ship the made-up login | caught |' 'LANE=forms | feature/* | The made-up forms | forms |' \
+  'LANE=sides | alpha-s* | The made-up side work | passed |' > "$T/alpha/dev/harness-contract.conf"
+printf '%s\n' "printf 'lane:login\\tcaught\\t2\\ta1,a2\\n'" "printf 'lane:forms\\tforms\\t1\\n'" \
+  "printf 'lane:sides\\tpassed\\t1\\n'" "printf 'lane:ghost\\tcaught\\t1\\n'" > "$T/bin/count-lanes.sh"
+lk() { run TEAM_REPORT_NOW="$NOW" BOARD_PROJECTS="$T/alpha" "$@"; }
+lk REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-lanes.sh" sh "$R" --config "$T/board.conf" --no-gh
+is "lane keys: exit 0" "$RC" 0
+has "a session on a branch two lanes match shows both" "$(block "login form")" "milestones: 2 caught (a1, a2) · 1 forms"
+has "so does every session on such a branch" "$(block "report writer")" "milestones: 2 caught (a1, a2) · 1 forms"
+has "a lane matched by the worktree's folder name" "$(block "bench runner")" "milestones: 1 passed"
+hasnt "and not the lanes of another branch" "$(block "bench runner")" "caught"
+has "each lane's count in the header" "$OUT" "  Lane milestones: alpha login: 2 caught; alpha forms: 1 forms; alpha sides: 1 passed"
+has "a key that names no lane is a note" "$OUT" "note      milestones of alpha: lane:ghost names no LANE line of its dev/harness-contract.conf"
+hasnt "and is shown on no session" "$(block "login form")" "3 caught"
+lk REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-lanes.sh" sh "$R" milestones --check alpha --config "$T/board.conf"
+has "--check: a lane: key that names no lane fails" "$OUT" "  FAIL  lane keys     lane:ghost names no LANE line"
+sed '$d' "$T/bin/count-lanes.sh" > "$T/bin/count-lanes-ok.sh"
+lk REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-lanes-ok.sh" sh "$R" milestones --check alpha --config "$T/board.conf"
+has "--check: lane: keys of declared lanes pass" "$OUT" "  PASS  lane keys     3 lane: keys, each a declared lane"
+has "and the lanes' labels are seen" "$OUT" "  lane  forms         The made-up forms: forms"
+rm -f "$T/alpha/dev/harness-contract.conf"
+
+echo "team-report: a contract on the default branch alone"
+# The contract is committed on the remote's default branch (origin/trunk here), and this
+# checkout is on a branch from before it: the file is not on disk, and its command's files
+# would not be either.
+printf '%s\n' 'MILESTONES_CMD=sh dev/count.sh' 'LANE=login | feature/* | Ship the made-up login | caught |' > "$T/contract.conf"
+BLOB=$(git -C "$T/alpha" hash-object -w "$T/contract.conf")
+GIT_INDEX_FILE="$T/index" git -C "$T/alpha" read-tree origin/main
+GIT_INDEX_FILE="$T/index" git -C "$T/alpha" update-index --add --cacheinfo "100644,$BLOB,dev/harness-contract.conf"
+TREE=$(GIT_INDEX_FILE="$T/index" git -C "$T/alpha" write-tree)
+TRUNK=$(GIT_AUTHOR_DATE="$(iso 800000)" GIT_COMMITTER_DATE="$(iso 800000)" $G -C "$T/alpha" commit-tree "$TREE" -p origin/main -m contract)
+git -C "$T/alpha" update-ref refs/remotes/origin/trunk "$TRUNK"
+git -C "$T/alpha" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+lk sh "$R" --config "$T/board.conf" --no-gh
+is "a contract on the default branch: exit 0" "$RC" 0
+has "the header says where it is" "$OUT" "  milestones: contract is on origin/trunk but not in this checkout (alpha)"
+hasnt "not that the project supplies none" "$OUT" "NOT SUPPLIED"
+has "its sessions say so" "$(block "login form")" "milestones: not in checkout"
+hasnt "and its command is not run" "$OUT" "unavailable"
+lk REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-lanes-ok.sh" sh "$R" --config "$T/board.conf" --no-gh
+has "a REPORT_MILESTONES line still wins, with the lanes of the default branch's contract" "$(block "login form")" "milestones: 2 caught (a1, a2)"
+has "a key of a lane only the checkout lacks is a note" "$OUT" "lane:forms names no LANE line"
+lk sh "$R" milestones --check alpha --config "$T/board.conf"
+is "--check with no command to run: exit 1" "$RC" 1
+has "it says why" "$OUT" "milestones of alpha: FAIL, its contract is on origin/trunk but not in this checkout"
+lk REPORT_MILESTONES="alpha${TAB}sh $T/bin/count-lanes-ok.sh" sh "$R" milestones --check alpha --config "$T/board.conf"
+has "--check reads the default branch's contract" "$OUT" "contract of alpha: dev/harness-contract.conf (contract is on origin/trunk but not in this checkout)"
+has "its lines are checked" "$OUT" "  PASS  parses        1 lane"
+git -C "$T/alpha" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$T/alpha" update-ref -d refs/remotes/origin/trunk
+
+echo "team-report: idle, not stale"
+# The team of the first report, where the idle session waits for a person instead: with no call
+# in the window it is idle; the busy one with nothing written for over REPORT_STALE_MIN is
+# still stale.
+rm -rf "$T/sessions-idle"
+cp -R "$T/sessions" "$T/sessions-idle"
+sed -i.bak 's/"status": "idle"/"status": "waiting"/' "$T/sessions-idle/s9.json"
+rm -f "$T/sessions-idle/"*.bak
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-idle" sh "$R" --config "$T/board.conf" --no-gh
+has "waiting for a person with no call in the window: idle" "$(block "docs tidy")" "IDLE   beta · docs tidy"
+has "with how long it has waited" "$(block "docs tidy")" "why       waiting for 3d00h, no call in the window"
+has "busy and silent: still stale" "$OUT" "STALE   beta · long job"
+has "the counts" "$OUT" "1 on track, 3 no evidence, 1 idle"
 
 echo "team-report: another CLI (BOARD_CLIS=\"claude codex\")"
 # Three made-up Codex sessions: one in alpha whose turn ended asking the human, one in beta (no
@@ -1211,10 +1381,10 @@ has "its tokens in the window" "$(block 'Made-up codex title')" "cost      2 cal
 has "and its turns" "$(block 'Made-up codex title')" "calls that write ?; turns 1; messages from you 1"
 has "the PRs it links are not read" "$(block 'Made-up codex title')" "PRs       ? (not read from codex)"
 has "a session with no token data gets no verdict that needs tokens" "$(block 'cxnotok1')" \
-  "ACTIVE   codex · beta · cxnotok1"
-has "it says why" "$(block 'cxnotok1')" "codex recorded no tokens for it"
+  "NO EVIDENCE   codex · beta · cxnotok1"
+has "it says why" "$(block 'cxnotok1')" "written 1m ago (codex recorded no tokens for it), but no commit, PR opened or merged, or milestone in the window; PRs not read from codex"
 has "and prints ? for what it lacks" "$(block 'cxnotok1')" "cost      no token data; context ? now"
-has "the table has ? for its tokens and calls" "$(printf '%s\n' "$OUT" | grep '^codex · beta · cxnotok1')" "ACTIVE               ?       ?       ?       ?       ?        ?"
+has "the table has ? for its tokens and calls" "$(printf '%s\n' "$OUT" | grep '^codex · beta · cxnotok1')" "NO EVIDENCE          ?       ?       ?       ?       ?        ?"
 hasnt "an ended Codex session needs --all" "$OUT" "cxended1"
 CLIS="claude codex" cx --all
 has "with --all it is listed as ended" "$(block 'cxended1')" "state     codex, ended 2h00m ago"
@@ -1222,7 +1392,7 @@ CLIS="claude codex" cx --format digest
 has "the digest's tokens are per CLI" "$OUT" "claude 7.1M tokens, codex 160k+? tokens;"
 CLIS="claude codex" cx --format markdown
 has "markdown: the cost per CLI" "$OUT" "- Cost: claude: "
-has "markdown: ? in the table" "$OUT" "| codex · beta · cxnotok1 | **ACTIVE** | \`?\` | \`?\` | \`?\` | \`?\` | \`?\` | \`?\` |"
+has "markdown: ? in the table" "$OUT" "| codex · beta · cxnotok1 | **NO EVIDENCE** | \`?\` | \`?\` | \`?\` | \`?\` | \`?\` | \`?\` |"
 CLIS="claude codex" cx --format digest --show-json
 has "Discord: tokens per CLI in the summary" "$OUT" "codex **160k**+?"
 CLIS="codex" cx

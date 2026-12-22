@@ -38,7 +38,7 @@ and REPORT_NAMES_FILE, the file that gives sessions their names (see "session na
 The registry and transcript formats are not a documented interface and may change: every
 field is read as optional.
 """
-import argparse, glob, importlib, json, os, re, shutil, signal, subprocess, sys, time, unicodedata
+import argparse, collections, glob, importlib, json, os, re, shutil, signal, subprocess, sys, time, unicodedata
 from datetime import datetime, timezone
 
 PROG = "agent-sessions"     # the caller sets its own name
@@ -586,12 +586,19 @@ def registry_named(sessions_dir):
 # busy (then (b) takes only a transcript written within STALE_AFTER: one still going). Its
 # current session is then, by the first rule that finds one:
 #   (a) the session its transcript's continued-in records lead to, followed repeatedly;
-#   (b) the most recently written transcript in the same project folder, with the same cwd,
+#   (b) its successors, followed repeatedly: a transcript in the same project folder whose
+#       first derived-from record (in its first HEAD_BYTES) names the session as the one it
+#       came from (after a clear, a resume or a fork), and that no registry entry whose
+#       process is gone names; of two, the most recently written;
+#   (c) the most recently written transcript in the same project folder, with the same cwd,
 #       written after the entry's last update and begun after the entry's own transcript's last
 #       write (RESOLVE_SLACK allowed), that no other registry entry claims: a live one (after
 #       this resolution too) or one whose process is gone (its session has ended).
-# Two entries that come to the same session are one: the one whose kind is not the plain
-# terminal (PLAIN_KIND) is kept and the other's pid noted. With nothing found the entry stays.
+# A transcript no registry entry names that (b) or (c) gives to two entries goes to neither,
+# with a note. Two entries that come to the same session otherwise are one: the one whose kind
+# is not the plain terminal (PLAIN_KIND) is kept and the other's pid noted. With nothing found
+# the entry stays. A moved entry keeps, in "chain", the sessions it went through (its own
+# first), so that a report can read their lines in its window too.
 
 RESOLVE_SLACK = 300         # seconds a registry update may run ahead of its transcript's last write
 RESOLVE_HOPS = 10           # continued-in records followed at most
@@ -624,6 +631,35 @@ def continued_in(path):
                 and isinstance(entry.get("continuedInSessionId"), str) and entry["continuedInSessionId"]:
             return entry["continuedInSessionId"]
     return None
+
+
+DERIVED = b'"derived-from"'
+_derived = {}
+
+
+def derived_from(path, session):
+    """The sessions a transcript says it came from: the ids of its first derived-from record
+    in its first HEAD_BYTES other than its own (empty when it has none)."""
+    if path not in _derived:
+        found = set()
+        try:
+            with open(path, "rb") as f:
+                head = f.read(HEAD_BYTES)
+        except OSError:
+            head = b""
+        for raw in head.split(b"\n") if DERIVED in head else []:
+            if DERIVED not in raw:
+                continue
+            try:
+                entry = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("type") == "derived-from" and isinstance(entry.get("sessions"), list):
+                found = set(item["id"] for item in entry["sessions"] if isinstance(item, dict)
+                            and isinstance(item.get("id"), str) and item["id"] and item["id"] != session)
+                break
+        _derived[path] = found
+    return _derived[path]
 
 
 def transcript_start(path):
@@ -687,11 +723,13 @@ def in_doubt(entry, own, now):
     return "silent" if entry.get("status") == "busy" and now - own[1] > STALE_AFTER else None
 
 
-def resolve_registry(registry, mains, transcripts, now, named=()):
+def resolve_registry(registry, mains, transcripts, now, named=(), notes=None):
     """{session id: registry entry} with each live entry under the session its process is in
-    now (see above). A moved entry is a copy with "was" (the id it had) and "sessionId" the new
-    one; a kept entry that another came to has "also_pids". registry may be None. named holds
-    the session ids of every registry entry, live or not (registry_named)."""
+    now (see above). A moved entry is a copy with "was" (the id it had), "chain" (the sessions
+    it went through, that one first) and "sessionId" the new one; a kept entry that another came
+    to has "also_pids". registry may be None. named holds the session ids of every registry
+    entry, live or not (registry_named). A transcript two entries would take is said in notes
+    (a list), when given."""
     if not registry:
         return registry
     times = {}
@@ -702,21 +740,30 @@ def resolve_registry(registry, mains, transcripts, now, named=()):
             times[session] = (mains[session][0], last_activity(*mains[session]))
         return times.get(session)
 
-    moved = {}
+    ended = set(named) - set(registry)
+    offered = {}        # session -> (the transcript it would go to, the sessions on the way)
     for session, entry in registry.items():
-        if not in_doubt(entry, own(session), now):
+        if session not in mains or not in_doubt(entry, own(session), now):
             continue
-        current, hops = session, 0
-        while current in mains and hops < RESOLVE_HOPS:
+        folder, bar = os.path.dirname(mains[session][0]), own(session)[1] - RESOLVE_SLACK
+        later = [(mtime, other) for other, (path, mtime) in mains.items()
+                 if other not in ended and mtime > bar and os.path.dirname(path) == folder]
+        current, chain = session, [session]
+        while len(chain) <= RESOLVE_HOPS:       # rules (a) and (b), a hop at a time
             following = continued_in(mains[current][0])
-            if not following or following == current or following not in mains:
+            if not following or following == current or following not in mains or following in chain:
+                children = sorted((mtime, other) for mtime, other in later
+                                  if other not in chain and current in derived_from(mains[other][0], other))
+                following = children[-1][1] if children else None
+            if not following:
                 break
-            current, hops = following, hops + 1
+            current = following
+            chain.append(current)
         if current != session:
-            moved[session] = current
-    claimed = set(registry) | set(moved.values()) | set(named)
-    doubtful = [s for s, e in registry.items() if s not in moved and in_doubt(e, own(s), now)]
-    doubtful.sort(key=lambda s: -(entry_updated(registry[s]) or 0))
+            offered[session] = (current, chain[:-1])
+    moved, chains = {}, {}
+    claimed = set(registry) | set(named) | set(target for target, _ in offered.values())
+    doubtful = [s for s, e in registry.items() if s not in offered and in_doubt(e, own(s), now)]
     for session in doubtful:
         entry = registry[session]
         cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) else ""
@@ -732,18 +779,27 @@ def resolve_registry(registry, mains, transcripts, now, named=()):
                 continue
             began, cwds = transcript_start(mains[other][0])
             if cwd and cwd in cwds and (stopped is None or (began is not None and began >= stopped)):
-                moved[session] = other
-                claimed.add(other)
+                offered[session] = (other, [session])
                 break
+    takers = collections.Counter(target for target, _ in offered.values() if target not in registry)
+    for session, (target, chain) in sorted(offered.items()):
+        if takers[target] > 1:
+            if notes is not None and session == min(s for s, (t, _) in offered.items() if t == target):
+                notes.append("transcript %s may hold %d live sessions (%s); given to none" % (
+                    target[:8], takers[target], ", ".join(s[:8] for s, (t, _) in sorted(offered.items()) if t == target)))
+            continue
+        moved[session], chains[session] = target, chain
     resolved = {}
     for session, entry in registry.items():
         current = moved.get(session, session)
         if current != session:
-            entry = dict(entry, sessionId=current, was=session)
+            entry = dict(entry, sessionId=current, was=session, chain=chains.get(session, [session]))
             entry.pop("name", None)         # the name was the old session's
         if current in resolved:
             kept, other = resolved[current], entry
-            if kept.get("kind") == PLAIN_KIND and other.get("kind") != PLAIN_KIND:
+            if (kept.get("kind") == PLAIN_KIND) > (other.get("kind") == PLAIN_KIND) \
+                    or (kept.get("kind") == PLAIN_KIND) == (other.get("kind") == PLAIN_KIND) and kept.get("was") \
+                    and not other.get("was"):     # the plain terminal's last; then the entry that moved
                 kept, other = other, kept
             kept = dict(kept, also_pids=kept.get("also_pids", []) + [other.get("pid")] + other.get("also_pids", []))
             if other.get("was") and not kept.get("was"):

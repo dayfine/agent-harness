@@ -55,6 +55,13 @@
 #
 # Sessions: every entry of the live registry whose process is alive. With no registry, a
 # session whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes.
+# An entry that kept an old session id while its process went on in another session (a
+# clear, a resume, a hand-over) is shown as that session, "was <old id>" in its state: found
+# by the transcripts' continued-in and derived-from records, else by the newest transcript of
+# its folder and cwd that no entry claims (dev/lib/agent_sessions.py, resolve_registry). A
+# transcript two entries could have gone on in goes to neither, with a note. Its counts
+# include the lines, in the window, of the sessions it went through; a line a later
+# transcript copied counts once. The names file still names it by the old id.
 #
 # Other agent CLIs (BOARD_CLIS, as on the board: status-board.sh): a session of another CLI is
 # read by its adapter (dev/lib/agent_sessions_<cli>.py) and listed when it was written in the
@@ -65,7 +72,8 @@
 # the CLI's own token count over the window. Its verdict follows the rules below, but one that
 # needs a count the CLI lacks is not given: no output only with its tokens and the human's
 # turns, spinning only by its ledger targets, idle-burn never (no scheduled wakes); with no
-# token data and a write in the window it is active. The header's cost, the digest and the
+# token data and a write in the window it has done something (on track or no evidence, as its
+# commits and milestones say; its PRs are not read). The header's cost, the digest and the
 # Discord summary then give one total per CLI, each with how many of its sessions had no
 # token data: token counts of different vendors are never added together. The context line
 # names each CLI's budget (BOARD_CONTEXT_BUDGET_<CLI>). The QUOTA lines are one per plan.
@@ -106,18 +114,19 @@
 #                   Calls, Tokens, Waste (the tokens of wakes that changed nothing and their
 #                   share, or none); the context line, the milestone lines and the lanes line.
 #                   Red when a quota window is critical or a session is stale, spinning or
-#                   idle-burn; amber when a window is fast or a session waits on the human or
-#                   has no output; else green.
+#                   idle-burn; amber when a window is fast or a session waits on the human,
+#                   has no output or has no evidence; else green.
 #   a session each  waiting on you, spinning, stale, idle-burn, no output, then on track,
-#                   active. Title: the label, a link to the session's Remote Control
+#                   no evidence. Title: the label, a link to the session's Remote Control
 #                   page when it has one. Colour, from the verdict alone: red (stale,
-#                   spinning, idle-burn), amber (waiting on you, no output), green.
+#                   spinning, idle-burn), amber (waiting on you, no output, no evidence), green.
 #                   Description: the goal, else the recap, in 160 characters. Fields Verdict,
 #                   Tokens (volume and calls), Context (now, "!" when over the budget, and the
 #                   peak when it differs), PRs ("3 opened · 2 merged"), Commits, Milestones,
 #                   and Needs you when there is one.
-#   the last one    the quiet sessions by label, in grey; and the sessions that did not fit,
-#                   the least urgent, by label and verdict, with their count in its title.
+#   the last one    the idle and quiet sessions by label and verdict, in grey; and the
+#                   sessions that did not fit, the least urgent, by label and verdict, with
+#                   their count in its title.
 #   lanes           after them, when a lane has work: "Lanes · N with work", a line per lane
 #                   (label, branch, commits, PRs opened and merged, runs, its sessions or "no
 #                   known session"), in grey, at most 1,200 characters ("and N more in the
@@ -170,13 +179,20 @@
 #   waiting on you  idle, or its turn has ended, and its last message has a "Needs you:"
 #                   sentence, or a recap newer than the human's last message names an action
 #                   for the human ("your call", "you choose", "waiting on you" ...)
-#   on track        something to show in the window
-#   active          calls in the window, nothing to show yet
-#   quiet           nothing in the window
+#   idle            alive, its status idle or waiting (for a person), and no call in the
+#                   window: never stale, which is for a busy session
+#   on track        evidence in the window: a commit, a PR opened or merged, or a milestone
+#                   count above 0 on its row. Calls that write, passed runs and PRs whose
+#                   state was not checked are shown in the reason but are no evidence.
+#   no evidence     calls in the window (for another CLI with no token data: a write in it),
+#                   and none of that evidence; the reason says what it did instead and when
+#                   the milestones or PRs could not be read
+#   quiet           nothing in the window (busy and not yet stale, ended, or no transcript)
 # The context budget (BOARD_CONTEXT_BUDGET) is no verdict: CTX has a "!" and the header counts
-# the sessions over it.
-# Order: waiting on you; stale, idle-burn, no output, spinning; on track and active by
-# volume; quiet.
+# the sessions over it. The verdict counts (the header, the digest and the Discord summary) give
+# each verdict its own number.
+# Order: waiting on you; stale, idle-burn, no output, spinning; on track, then no evidence, by
+# volume; idle; quiet.
 #
 # Milestones: what a project counts as progress (dex entries caught, story checkpoints
 # passed ...), from a command the project supplies. Every project in BOARD_PROJECTS with a
@@ -189,18 +205,30 @@
 #                       for at most REPORT_MILESTONES_TIMEOUT seconds (20). It prints lines
 #                         KEY<TAB>LABEL<TAB>COUNT[<TAB>DETAIL]
 #                       KEY: a session id or a prefix of one (6 characters or more), a
-#                       worktree path, a branch name, or * for the whole project; a session
+#                       worktree path, a branch name, lane:<name> for a lane of the
+#                       project's contract (below), or * for the whole project; a session
 #                       shows the lines its key matches, and * lines go in the header as
-#                       "Project milestones". COUNT is a whole number; DETAIL, when given, the
+#                       "Project milestones". A lane: line is shown on every session whose
+#                       branch in the window, or worktree (its path or folder name), matches
+#                       the lane's where pattern (a shell glob, as frlg/*): a session on a
+#                       branch two lanes match shows both. Each lane's lines also go in the
+#                       header as "Lane milestones", and a lane: key that names no lane of
+#                       the contract is a note. COUNT is a whole number; DETAIL, when given, the
 #                       ids of the items counted, comma-separated, as many as COUNT. A command
 #                       that fails or is slow gives "milestones: unavailable (<reason>)" once
 #                       in the header, never a failed report.
 #   A project with no REPORT_MILESTONES line supplies its command itself, in its checked-in
 #   contract file dev/harness-contract.conf (template: dev/harness-contract.conf.example): a
 #   line MILESTONES_CMD=COMMAND, and one LANE=name | where | goal | label | resource line per
-#   lane of work. The file is read as text; only the command is run, as above. "milestones
-#   --check" also checks the file: every line parses, lane names differ, and it warns about a
-#   lane whose label the counter did not print in the last 7 days.
+#   lane of work. The file is read as text; only the command is run, as above. When the main
+#   worktree's checkout has no such file (a branch from before it), it is read from the
+#   remote's default branch as git holds it (origin/HEAD, else origin/main or origin/master;
+#   no fetch): its LANE lines count, but its command is not run from a checkout that lacks its
+#   files, and the header says "milestones: contract is on <branch> but not in this
+#   checkout" (a REPORT_MILESTONES line still wins). "milestones --check" also checks the
+#   file: every line parses, lane names differ, every lane: key the counter printed in the
+#   last 7 days names a lane, and it warns about a lane whose label the counter did not print
+#   then.
 #   The rule a counter follows: its counts come from records a program wrote (a results
 #   table, a ledger, git, the tracker), never from what an agent said it did, and each label
 #   names a thing a person could verify. "milestones --check" tests what it can of that: the

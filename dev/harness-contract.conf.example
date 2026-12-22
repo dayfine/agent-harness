@@ -14,5 +14,6 @@ MILESTONES_CMD=python3 dev/harness/milestones.py
 # One LANE line per lane of work, five fields split by "|":
 #   name | where (a branch or worktree pattern) | goal, in one line | milestone label | scarce resource
 # The label is one the counter prints; the resource is the gate's name for what the lane's
-# scarce runs use, and may be empty.
+# scarce runs use, and may be empty. The counter keys a lane's counts as lane:<name>; the
+# report shows them on every session whose branch (or worktree) matches the lane's where.
 LANE=example-lane | example/* | What this lane is for, in one line | things finished | bench-a
