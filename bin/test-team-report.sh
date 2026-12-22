@@ -938,9 +938,11 @@ folder = os.path.join(T, "tr-moved", "-p-beta")
 os.makedirs(folder, exist_ok=True)
 
 
-def transcript(session, began, written, title=None, cwd=T + "/beta", then=None):
+def transcript(session, began, written, title=None, cwd=T + "/beta", then=None, came_from=None):
     stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
-    lines = [{"type": "user", "timestamp": stamp(began), "cwd": cwd, "sessionId": session,
+    lines = [{"type": "derived-from", "sessionId": session, "v": 1,
+              "sessions": [{"id": came_from, "type": "made-up", "via": "clear"}]}] if came_from else []
+    lines += [{"type": "user", "timestamp": stamp(began), "cwd": cwd, "sessionId": session,
               "message": {"role": "user", "content": "A made-up prompt."}}]
     if title:
         lines.append({"type": "ai-title", "aiTitle": title, "sessionId": session})
@@ -972,7 +974,9 @@ transcript("movd0040-gggg", 9000, 7000, "Old after bookkeeping")
 with open(os.path.join(folder, "movd0040-gggg.jsonl"), "a") as f:
     f.write(json.dumps({"type": "bridge-session", "sessionId": "movd0040-gggg"}) + "\n")
 os.utime(os.path.join(folder, "movd0040-gggg.jsonl"), (NOW - 30, NOW - 30))
-transcript("movd0041-gggg", 6000, 45, "New after bookkeeping")
+# The newer one names the old one as where it came from, so the busy and silent movd0010 and
+# this entry do not both want it.
+transcript("movd0041-gggg", 6000, 45, "New after bookkeeping", came_from="movd0040-gggg")
 EOF
 mkdir -p "$T/sessions-moved"
 # moved_entry <file> <session> <kind> <status> <seconds since its last update> [<data after the JSON>]
@@ -1010,6 +1014,93 @@ has "seven entries, six sessions" "$(printf '%s\n' "$OUT" | head -1)" "6 session
 run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-moved" BOARD_TRANSCRIPTS_DIR="$T/tr-moved" \
   REPORT_NAMES_FILE="$T/moved-names.tsv" sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
 has "the board resolves them the same way" "$OUT" "was movd0010"
+
+# A process that went on in new sessions (two clears) while its registry entry kept the first
+# id: each new transcript names the one before it in a derived-from record. The last one's
+# newest line with a time is 17 h old (the process then only appended lines with none), so
+# only that record finds it. Two silent entries one orphan could belong to get none of it, and
+# a newer subagent transcript is no session to move to.
+python3 - "$T" "$NOW" <<'EOF'
+import json, os, sys, time
+T, NOW = sys.argv[1], int(sys.argv[2])
+stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+
+
+def transcript(session, folder, cwd, calls, written, came_from=None, title=None, agent=None, then=None):
+    lines = [{"type": "derived-from", "sessionId": session, "v": 1,
+              "sessions": [{"id": came_from, "type": "made-up", "via": "clear"},
+                           {"id": session, "type": "made-up", "via": "compact"}]}] if came_from else []
+    if title:
+        lines.append({"type": "ai-title", "aiTitle": title, "sessionId": session})
+    for i, ago in enumerate(calls):
+        lines.append({"type": "user", "timestamp": stamp(ago + 60), "cwd": cwd, "sessionId": session,
+                      "uuid": "u-%s-%d" % (session, i), "origin": {"kind": "human"}, "turnOrigin": "human",
+                      "message": {"role": "user", "content": "A made-up prompt."}})
+        lines.append({"type": "assistant", "timestamp": stamp(ago), "cwd": cwd, "sessionId": session,
+                      "uuid": "a-%s-%d" % (session, i),
+                      "message": {"id": "m-%s-%d" % (session, i), "role": "assistant", "stop_reason": "end_turn",
+                                  "content": [{"type": "text", "text": "Made up."}],
+                                  "usage": {"input_tokens": 1000, "output_tokens": 10}}})
+    if then:
+        lines.append({"type": "continued-in", "timestamp": stamp(calls[-1]), "sessionId": session,
+                      "continuedInSessionId": then})
+    lines.append({"type": "made-up-bookkeeping", "sessionId": session})     # no time
+    base = os.path.join(T, "tr-succ", folder)
+    path = os.path.join(base, session, "subagents", "agent-%s.jsonl" % agent) if agent else os.path.join(base, session + ".jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("".join(json.dumps(line) + "\n" for line in lines))
+    os.utime(path, (NOW - written, NOW - written))
+
+
+beta, side = T + "/beta", T + "/alpha-side"
+transcript("succ0001-ssss", "-p-beta", beta, [360000], 360000, title="First of three")
+transcript("succ0002-ssss", "-p-beta", beta, [72000], 72000, came_from="succ0001-ssss")
+transcript("succ0003-ssss", "-p-beta", beta, [61200], 2400, came_from="succ0002-ssss", title="Third of three")
+transcript("twin0001-tttt", "-p-twins", T + "/twins", [7000], 7000)
+transcript("twin0002-tttt", "-p-twins", T + "/twins", [7000], 7000)
+transcript("twin0009-tttt", "-p-twins", T + "/twins", [5000, 60], 60, title="Whose is it")
+transcript("subw0001-wwww", "-p-alpha-side", side, [7000], 7000)
+transcript("subw0009-wwww", "-p-alpha-side", side, [60], 60, agent="x1")
+# a continued-in record, then a derived-from one; and a successor with a live entry of its own
+transcript("cont0001-cccc", "-p-cont", T + "/cont", [9000], 9000, then="cont0002-cccc")
+transcript("cont0002-cccc", "-p-cont", T + "/cont", [8000], 8000)
+transcript("cont0003-cccc", "-p-cont", T + "/cont", [7000, 100], 100, came_from="cont0002-cccc", title="After both")
+transcript("live0001-llll", "-p-live", T + "/live", [9000], 9000)
+transcript("live0002-llll", "-p-live", T + "/live", [100], 100, came_from="live0001-llll", title="Its own entry")
+EOF
+mkdir -p "$T/sessions-succ"
+# succ_entry <file> <session> <cwd> <seconds since its last update>
+succ_entry() {
+  printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "kind": "interactive", "status": "busy", "updatedAt": %s, "statusUpdatedAt": %s}\n' \
+    "$$" "$2" "$3" "$(( (NOW - $4) * 1000 ))" "$(( (NOW - $4) * 1000 ))" > "$T/sessions-succ/$1.json"
+}
+succ_entry a succ0001-ssss "$T/beta" 360000
+succ_entry b twin0001-tttt "$T/twins" 7000
+succ_entry c twin0002-tttt "$T/twins" 7000
+succ_entry d subw0001-wwww "$T/alpha-side" 7000
+succ_entry e cont0001-cccc "$T/cont" 9000
+succ_entry f live0001-llll "$T/live" 9000
+succ_entry g live0002-llll "$T/live" 60
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-succ" BOARD_TRANSCRIPTS_DIR="$T/tr-succ" sh "$R" --config "$T/board.conf" --no-gh
+B=$(block "Third of three")
+has "derived-from records are followed to the newest successor" "$B" "was succ0001"
+hasnt "so it is not stale" "$B" "STALE"
+has "its last write is the successor's" "$B" "last write 40m ago"
+has "the calls of the sessions it went through in the window count too" "$B" "cost      2 calls,"
+hasnt "and the middle one is no session of its own" "$OUT" "succ0002"
+is "two entries one orphan could belong to: both stay" "$(printf '%s\n' "$OUT" | grep -c '^STALE   twins · twin000[12]')" 2
+has "and a note says so" "$OUT" "note      transcript twin0009 may hold 2 live sessions (twin0001, twin0002); given to none"
+hasnt "the orphan is no session" "$OUT" "Whose is it"
+has "a newer subagent transcript is not where a session went on" "$OUT" "STALE   alpha · subw0001"
+hasnt "and it names no was" "$(block "subw0001")" "was "
+run STATUS_BOARD_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-succ" BOARD_TRANSCRIPTS_DIR="$T/tr-succ" \
+  sh "$SCRIPT_DIR/../dev/lib/status-board.sh" --config "$T/board.conf" --no-gh
+has "the board follows derived-from records too" "$OUT" "was succ0001"
+run TEAM_REPORT_NOW="$NOW" BOARD_SESSIONS_DIR="$T/sessions-succ" BOARD_TRANSCRIPTS_DIR="$T/tr-succ" sh "$R" --config "$T/board.conf" --no-gh
+has "a continued-in record, then a derived-from one" "$(block "After both")" "was cont0001"
+is "an entry that comes to a session with a live entry of its own is one row" "$(printf '%s\n' "$OUT" | grep -c '^[A-Z][A-Z -]*   live · Its own entry')" 1
+has "and that entry's state is kept, with the other pid" "$(block "Its own entry")" "state     interactive, busy 1m"
 
 # ---- milestones: what each project counts ----
 echo "team-report: milestones"

@@ -167,6 +167,7 @@ class Activity(object):
         self.write_tools, self.change_commands = write_tools, change_commands
         self.calls = {}             # (message id, request id) -> [the CALL_KEYS counts, its turn, in a subagent]
         self.tool_ids = set()
+        self.uuids = set()
         self.end_ids = set()
         self.turn = {"kind": "", "tools": 0, "changed": False, "text": 0}   # starts anew at each prompt
         self.wakes = []             # the turns that a scheduled prompt started
@@ -198,6 +199,10 @@ class Activity(object):
 
     def line(self, entry, when, side):
         kind = entry.get("type")
+        if isinstance(entry.get("uuid"), str):
+            if entry["uuid"] in self.uuids:      # a line a later transcript of the session copied
+                return
+            self.uuids.add(entry["uuid"])
         self.lines += 1
         if when is not None and not side and (self.first is None or when < self.first):
             self.first = when
@@ -955,12 +960,15 @@ def rules():
             "tools": set(setting("REPORT_WRITE_TOOLS", WRITE_TOOLS).split())}
 
 
-def session_report(session_id, transcript, subagents, entry, ended, start, now, rule):
-    """One session: the board's row of it, and what it did in the window."""
+def session_report(session_id, transcript, subagents, entry, ended, start, now, rule, before=()):
+    """One session: the board's row of it, and what it did in the window. before: the
+    transcripts (path, mtime) of the sessions its process was in before this one, oldest first
+    (resolve_registry's chain), read first."""
     row = session_row(session_id, transcript, entry, now)
     did = Activity(rule["tools"], rule["commands"])
-    if transcript and transcript[1] >= start:
-        did.read(transcript[0], start, rule["cap"], True)
+    for path, mtime in list(before) + ([transcript] if transcript else []):
+        if mtime >= start:
+            did.read(path, start, rule["cap"], True)
     for path, mtime in subagents:
         if mtime >= start:
             did.read(path, start, rule["cap"], False)
@@ -1164,7 +1172,7 @@ def gather(opts, now):
     quota = [window for window in plan_windows(now, notes) if window["state"] != "unknown"]
     transcripts, sessions_dir = session_dirs()
     mains, subs, found = session_files(transcripts) if reads_claude() else ({}, {}, True)
-    registry = resolve_registry(live_registry(sessions_dir), mains, transcripts, now, registry_named(sessions_dir)) \
+    registry = resolve_registry(live_registry(sessions_dir), mains, transcripts, now, registry_named(sessions_dir), notes) \
         if reads_claude() else {}
     chosen = dict.fromkeys(registry or {}, False)       # session id -> it has ended
     if registry is None and not found:
@@ -1181,8 +1189,9 @@ def gather(opts, now):
     reports = []
     for session, ended in chosen.items():
         try:
-            reports.append(session_report(session, mains.get(session), subs.get(session, []),
-                                          (registry or {}).get(session), ended, start, now, rule))
+            entry = (registry or {}).get(session) or {}
+            reports.append(session_report(session, mains.get(session), subs.get(session, []), entry or None,
+                                          ended, start, now, rule, [mains[s] for s in entry.get("chain") or [] if s in mains]))
         except Exception as error:  # the formats are not documented: one surprise must not take the report down
             notes.append("session %s could not be read: %s" % (session[:8], type(error).__name__))
     for row in adapter_rows(now, opts.hours * 3600, notes):

@@ -55,6 +55,13 @@
 #
 # Sessions: every entry of the live registry whose process is alive. With no registry, a
 # session whose transcript was written in the last BOARD_SESSION_WINDOW_MIN minutes.
+# An entry that kept an old session id while its process went on in another session (a
+# clear, a resume, a hand-over) is shown as that session, "was <old id>" in its state: found
+# by the transcripts' continued-in and derived-from records, else by the newest transcript of
+# its folder and cwd that no entry claims (dev/lib/agent_sessions.py, resolve_registry). A
+# transcript two entries could have gone on in goes to neither, with a note. Its counts
+# include the lines, in the window, of the sessions it went through; a line a later
+# transcript copied counts once. The names file still names it by the old id.
 #
 # Other agent CLIs (BOARD_CLIS, as on the board: status-board.sh): a session of another CLI is
 # read by its adapter (dev/lib/agent_sessions_<cli>.py) and listed when it was written in the
