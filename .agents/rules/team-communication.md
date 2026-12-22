@@ -67,7 +67,9 @@ is written once, in the project, in a checked-in contract file
 - **Its lanes.** One `LANE=name | where | goal | milestone label | scarce resource`
   line per lane of work: the lane's name, the branches or worktrees it works
   in, its goal in one line, the label its progress is counted under, and the
-  scarce resource its runs use, if any.
+  scarce resource its runs use, if any. The counter can key a count to a lane
+  (`lane:<name>`): the report shows it on every session working on a branch
+  the lane's `where` matches.
 
 `sh dev/lib/team-report.sh milestones --check` checks both. Whoever starts a
 new lane adds its line in the pull request that starts it; a session working

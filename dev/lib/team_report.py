@@ -13,7 +13,7 @@ import agent_sessions  # noqa: E402
 from agent_sessions import *  # noqa: E402,F401,F403  # the shared reader, as one program
 import lanes  # noqa: E402
 
-import collections, tempfile, textwrap, zlib
+import collections, fnmatch, tempfile, textwrap, zlib
 
 PROG = "team-report"
 agent_sessions.PROG = PROG
@@ -38,6 +38,7 @@ EMBED_LANE = 200            # characters of one lane's line in the lanes card
 EMBED_LANES = 1200          # characters of the lanes card: what the session cards cannot use
 EMBED_COLOURS = {"red": 0xED4245, "amber": 0xF0B232, "green": 0x57F287, "grey": 0x95A5A6}
 EMBED_ORDER = ("waiting on you", "spinning", "stale", "idle-burn", "no output")
+QUIET = ("idle", "quiet")   # the verdicts the Discord message only names, in its last embed
 NAME_GOAL = 60              # characters of a goal in the names listing
 LAST_CHARS = 200            # characters of a last message shown in place of a recap
 GOAL_CHARS = 300            # characters of a goal
@@ -69,9 +70,9 @@ HUMAN_ACTION = re.compile(r"(?i)\b(needs? you\b|need your|waiting (on|for) you|f
                           r"|your (call|decision|choice|review|approval|answer|input|go-ahead|turn|confirmation)\b"
                           r"|you (choose|decide|pick|approve|confirm)\b)")
 RECAP_HINT = re.compile(r"(?i)\s*\([^()]*\brecaps?\b[^()]*\)\s*$")
-VERDICTS = ("waiting on you", "stale", "idle-burn", "no output", "spinning", "on track", "active", "quiet")
-RANK = {"waiting on you": 0, "stale": 1, "idle-burn": 1, "no output": 1, "spinning": 1, "on track": 2, "active": 3,
-        "quiet": 4}
+VERDICTS = ("waiting on you", "stale", "idle-burn", "no output", "spinning", "on track", "no evidence", "idle", "quiet")
+RANK = {"waiting on you": 0, "stale": 1, "idle-burn": 1, "no output": 1, "spinning": 1, "on track": 2, "no evidence": 3,
+        "idle": 4, "quiet": 5}
 MILESTONE_LINE = re.compile(r"(?mi)^[ \t>*_#-]*Milestone:[*_]*[ \t]*(.*)$")
 MILESTONE_DETAIL = 80       # characters of a milestone's items in a session's block
 CHECK_DAYS = 7              # days of the human's table in milestones --check
@@ -568,14 +569,29 @@ CONTRACT_FILE = os.path.join("dev", "harness-contract.conf")
 LANE_FIELDS = ("name", "where", "goal", "milestone label", "scarce resource")
 
 
-def contract_of(folder):
-    """A project's contract file, read as text and never run: (its MILESTONES_CMD or None, its
-    LANE lines as dicts, [(line number, what is wrong)]). (None, [], []) when it has none."""
+def contract_text(folder):
+    """(the text of a project's contract file, where it is from): from the checkout (None), or,
+    when the checkout has none, from the remote's default branch as git holds it (its ref, as
+    "origin/main"; no fetch). (None, None) when neither has one."""
     try:
         with open(os.path.join(folder, CONTRACT_FILE), encoding="utf-8", errors="replace") as f:
-            text = f.read()
+            return f.read(), None
     except OSError:
-        return None, [], []
+        pass
+    base = lanes.default_base(folder) if os.path.isdir(folder) else None
+    if not base:
+        return None, None
+    code, out, _ = run(["git", "-C", folder, "show", "%s:%s" % (base, CONTRACT_FILE)])
+    return (out, base) if code == 0 else (None, None)
+
+
+def contract_of(folder):
+    """A project's contract file, read as text and never run: (its MILESTONES_CMD or None, its
+    LANE lines as dicts, [(line number, what is wrong)], where it is from: None for the
+    checkout, else the default branch's ref). (None, [], [], None) when it has none."""
+    text, source = contract_text(folder)
+    if text is None:
+        return None, [], [], None
     command, lanes, wrong = None, [], []
     for number, line in enumerate(text.splitlines(), 1):
         key, eq, value = line.strip().partition("=")
@@ -596,10 +612,14 @@ def contract_of(folder):
                 lanes.append(dict(zip(LANE_FIELDS, fields)))
         else:
             wrong.append((number, "not MILESTONES_CMD=... or LANE=...: %s" % cut(line.strip(), 40)))
-    return command, lanes, wrong
+    return command, lanes, wrong, source
 
 
-def milestone_commands():
+def milestone_commands(elsewhere=None):
+    """{project: the command that counts its milestones}: its REPORT_MILESTONES line, else the
+    MILESTONES_CMD of its contract file. A contract read from the default branch and not from
+    the checkout gives no command, since its files may not be there: such a project goes in
+    elsewhere ({project: the branch}) when it is given."""
     commands = {}
     for line in os.environ.get("REPORT_MILESTONES", "").splitlines():
         name, tab, command = line.partition("\t")
@@ -607,24 +627,52 @@ def milestone_commands():
             commands[name.strip()] = command.strip()
     for name, folder in configured_projects().items():
         if name not in commands:
-            command = contract_of(folder)[0]
-            if command:
+            command, _, _, source = contract_of(folder)
+            if command and source is None:
                 commands[name] = command
+            elif command and elsewhere is not None:
+                elsewhere[name] = source
     return commands
 
 
-def check_contract(name, folder, labels, out):
-    """The contract file's own lines: every one parses, lane names differ, and each lane's label
-    is one the counter printed over the last week (a warning when it is not: it may be early)."""
-    command, lanes, wrong = contract_of(folder)
-    if command is None and not lanes and not wrong:
+def not_in_checkout(branch):
+    return "contract is on %s but not in this checkout" % branch
+
+
+def lane_globs(folder):
+    """{lane name: its where pattern} of the LANE lines of a project's contract file."""
+    return dict((lane["name"], lane["where"]) for lane in contract_of(folder)[1]) if folder else {}
+
+
+LANE_KEY = "lane:"
+
+
+def lane_matches(where, report):
+    """A lane's where pattern matches a branch the session worked on in the window, or the
+    folder (or its name) of a worktree it worked in."""
+    places = set(report["branches"]) | set(report["worktrees"]) \
+        | set(os.path.basename(top.rstrip("/")) for top in report["worktrees"])
+    return any(place and fnmatch.fnmatchcase(place, where) for place in places)
+
+
+def check_contract(name, folder, labels, keys, out):
+    """The contract file's own lines: every one parses, lane names differ, every lane: key the
+    counter printed over the last week names a lane, and each lane's label is one the counter
+    printed then (a warning when it is not: it may be early)."""
+    command, lanes, wrong, source = contract_of(folder)
+    declared = set(lane["name"] for lane in lanes)
+    unknown = sorted(key for key in keys if key[len(LANE_KEY):] not in declared)
+    if command is None and not lanes and not wrong and not unknown:
         return True
-    out.append("contract of %s: %s" % (name, CONTRACT_FILE))
+    out.append("contract of %s: %s%s" % (name, CONTRACT_FILE, " (%s)" % not_in_checkout(source) if source else ""))
     names = [lane["name"] for lane in lanes]
     twice = sorted(set(n for n in names if names.count(n) > 1))
     results = [("parses", not wrong, "%s" % some(len(lanes), "lane") if not wrong
                 else "line %d: %s" % wrong[0]),
-               ("lane names", not twice, "all differ" if not twice else "%s is there twice" % twice[0])]
+               ("lane names", not twice, "all differ" if not twice else "%s is there twice" % twice[0]),
+               ("lane keys", not unknown, ("%s, each a declared lane" % some(len(keys), "lane: key") if keys
+                                           else "the counter printed none") if not unknown
+                else "%s names no LANE line" % unknown[0])]
     out += ["  %s  %s %s" % ("PASS" if ok else "FAIL", cell(rule, 13), why) for rule, ok, why in results]
     for lane in lanes:
         seen = lane["milestone label"] in labels
@@ -685,10 +733,14 @@ def parse_counter(text):
     return rows, bad
 
 
-def milestone_matches(key, report):
-    """A key names a session by its id (or the id it had), a worktree it worked in, or a branch."""
+def milestone_matches(key, report, globs=None):
+    """A key names a session by its id (or the id it had), a worktree it worked in, a branch, or
+    a lane of the project's contract (lane:<name>) whose where pattern matches one of those."""
     if key == "*":
         return False
+    if key.startswith(LANE_KEY):
+        where = (globs or {}).get(key[len(LANE_KEY):])
+        return bool(where) and lane_matches(where, report)
     if len(key) >= NAME_PREFIX_MIN and any(i and i.startswith(key) for i in (report["id"], report["row"].get("was"))):
         return True
     return key in report["worktrees"] or os.path.realpath(key) in report["worktrees"] or key in report["branches"]
@@ -706,19 +758,24 @@ def add_up(rows):
 
 def milestones_for(reports, start, now, notes):
     """Run each project's command once and give every session its milestones and ms_state (ok,
-    not supplied, unavailable, none). Returns the header's facts: the project rows, the projects
-    that supply none, and the ones whose command failed."""
-    commands, configured = milestone_commands(), configured_projects()
-    found = {"project": [], "missing": [], "failed": []}
+    not supplied, not in checkout, unavailable, none). Returns the header's facts: the project
+    rows, the lane rows, the projects that supply none, those whose contract is on the default
+    branch alone, and the ones whose command failed."""
+    elsewhere = {}
+    commands, configured = milestone_commands(elsewhere), configured_projects()
+    found = {"project": [], "lane": [], "missing": [], "elsewhere": [], "failed": []}
     for name in sorted(set(report["row"]["home"] for report in reports)):
         mine = [report for report in reports if report["row"]["home"] == name]
         if name not in commands:
-            if name in configured:
+            if name in elsewhere:
+                found["elsewhere"].append((name, elsewhere[name]))
+            elif name in configured:
                 found["missing"].append(name)
-                for report in mine:
-                    report["ms_state"] = "not supplied"
+            for report in mine if name in configured else []:
+                report["ms_state"] = "not in checkout" if name in elsewhere else "not supplied"
             continue
         folder = project_folder_of(name, reports)
+        globs = lane_globs(folder)
         output, failed = run_counter(commands[name], folder, start, now) if folder else (None, "no project folder")
         if failed:
             found["failed"].append((name, failed))
@@ -729,10 +786,17 @@ def milestones_for(reports, start, now, notes):
         if bad:
             notes.append("milestones of %s: %s not read (team-report.sh milestones --check %s)" % (
                 name, some(len(bad), "line"), name))
+        unknown = sorted(set(row["key"] for row in rows if row["key"].startswith(LANE_KEY)
+                             and row["key"][len(LANE_KEY):] not in globs))
+        if unknown:
+            notes.append("milestones of %s: %s names no LANE line of its %s (team-report.sh milestones --check %s)" % (
+                name, unknown[0], CONTRACT_FILE, name))
         found["project"] += [(name, mark) for mark in add_up([row for row in rows if row["key"] == "*"])]
+        for lane in globs:
+            found["lane"] += [(name, lane, mark) for mark in add_up([row for row in rows if row["key"] == LANE_KEY + lane])]
         for report in mine:
             report["ms_state"] = "ok"
-            report["milestones"] = add_up([row for row in rows if milestone_matches(row["key"], report)])
+            report["milestones"] = add_up([row for row in rows if milestone_matches(row["key"], report, globs)])
     return found
 
 
@@ -745,8 +809,8 @@ def milestone_brief(report, number="%d", items=False):
     the project gives none."""
     if report["ms_state"] == "not supplied":
         return "NOT SUPPLIED"
-    if report["ms_state"] == "unavailable":
-        return "unavailable"
+    if report["ms_state"] in ("unavailable", "not in checkout"):
+        return report["ms_state"]
     if report["ms_state"] == "none":
         return "-"
     marks = sorted(report["milestones"], key=lambda m: m["label"].lower() != report["focus"].lower())
@@ -763,8 +827,13 @@ def milestone_header(team):
     if found["project"]:
         lines.append(("Project milestones", "; ".join("%s: %d %s" % (name, mark["count"], mark["label"])
                                                     for name, mark in found["project"])))
+    if found["lane"]:
+        lines.append(("Lane milestones", "; ".join("%s %s: %d %s" % (name, lane, mark["count"], mark["label"])
+                                                 for name, lane, mark in found["lane"])))
     if found["missing"]:
         lines.append(("milestones", "NOT SUPPLIED (%s)" % ", ".join(found["missing"])))
+    for name, branch in found["elsewhere"]:
+        lines.append(("milestones", "%s (%s)" % (not_in_checkout(branch), name)))
     if found["failed"]:
         lines.append(("milestones", "unavailable (%s)" % "; ".join("%s: %s" % item for item in found["failed"])))
     return lines
@@ -842,22 +911,30 @@ def milestones_main(argv):
     parser.add_argument("project", nargs="?", help="only this project (its folder name)")
     parser.add_argument("--config", metavar="FILE", help="the board's config file (a sourced shell file)")
     opts = parser.parse_args(argv)
-    commands = milestone_commands()
-    if opts.project and opts.project not in commands:
+    elsewhere = {}
+    commands = milestone_commands(elsewhere)
+    if opts.project and opts.project not in commands and opts.project not in elsewhere:
         usage_error("no REPORT_MILESTONES line for %s, and no MILESTONES_CMD in its %s" % (opts.project, CONTRACT_FILE))
-    if not commands:
+    if not commands and not elsewhere:
         usage_error("REPORT_MILESTONES names no project, and no project has a MILESTONES_CMD in its %s" % CONTRACT_FILE)
     out, passed = [], True
-    for name in [opts.project] if opts.project else sorted(commands):
+    for name in [opts.project] if opts.project else sorted(set(commands) | set(elsewhere)):
         folder = configured_projects().get(name)
+        if name not in commands:
+            out.append("milestones of %s: FAIL, its %s (update the checkout, or add a REPORT_MILESTONES line)"
+                       % (name, not_in_checkout(elsewhere[name])))
+            passed = False
+            continue
         if not folder:
             out.append("milestones of %s: FAIL, no project folder (add it to BOARD_PROJECTS)" % name)
             passed = False
             continue
         passed = check_milestones(name, commands[name], folder, clock(), out) and passed
         week, _ = run_counter(commands[name], folder, clock() - CHECK_DAYS * 86400, clock())
-        labels = set(row["label"] for row in parse_counter(week or "")[0])
-        passed = check_contract(name, folder, labels, out) and passed
+        rows = parse_counter(week or "")[0]
+        labels = set(row["label"] for row in rows)
+        keys = set(row["key"] for row in rows if row["key"].startswith(LANE_KEY))
+        passed = check_contract(name, folder, labels, keys, out) and passed
     print("\n".join(out))
     return 0 if passed else 1
 
@@ -976,12 +1053,17 @@ def judge_other(report, rule, start):
     if row["status"] == "idle" and report["needs"]:
         asked = report["last_age"]
         return "waiting on you", "%s; its last message asks" % ("for %s" % age(asked) if asked is not None else "idle")
-    if shown:
+    wrote = not report["tokens_known"] and row["age"] is not None and row["age"] <= rule["hours"] * 3600
+    if not (cost["calls"] or cost["tokens"] or wrote) and idle(report):
+        return idle(report)
+    if evidence(report):
         return "on track", ", ".join(shown)
     if report["calls_known"] and cost["calls"]:
-        return "active", "%s, nothing to show yet" % some(cost["calls"], "call")
-    if not report["tokens_known"] and row["age"] is not None and row["age"] <= rule["hours"] * 3600:
-        return "active", "written %s ago, nothing to show yet; %s recorded no tokens for it" % (age(row["age"]), row["cli"])
+        return no_evidence(report, some(cost["calls"], "call"))
+    if report["tokens_known"] and cost["tokens"]:
+        return no_evidence(report, "%s tokens" % volume(cost["tokens"]))
+    if wrote:
+        return no_evidence(report, "written %s ago (%s recorded no tokens for it)" % (age(row["age"]), row["cli"]))
     return "quiet", "nothing in the window"
 
 
@@ -999,6 +1081,37 @@ def to_show(report, start):
         (report["runs"]["pass"], "run passed", "runs passed", "run passed" if report["runs"]["pass"] == 1 else "runs passed"),
         (sum(m["count"] for m in report["milestones"]), "milestone", None, "milestones"),
         (report["did"].writes, "call that writes", "calls that write", "write" if report["did"].writes == 1 else "writes")) if item[0]]
+
+
+EVIDENCE = ("commit", "PR merged", "PR opened", "milestone")     # what makes a session on track: to_show's words
+
+
+def evidence(report):
+    """What makes a session on track, of what it has to show: commits, PRs opened or merged in
+    the window, and milestones. Calls that write, passed runs and PRs whose state is not known
+    are no evidence of their own."""
+    return [item for item in report["shown"] if item[1] in EVIDENCE]
+
+
+def no_evidence(report, done):
+    """The reason of a session that did something (done: its calls, or that it wrote) and has
+    no commit, PR opened or merged, or milestone to show for it."""
+    other = [some(n, what, many) for n, what, many, _ in report["shown"] if what not in EVIDENCE]
+    unknown = [text for text in ("PRs not read from %s" % report["cli"] if report.get("cli") else "",
+                                 {"not supplied": "milestones NOT SUPPLIED", "not in checkout": "milestones not in this "
+                                  "checkout", "unavailable": "milestones unavailable"}.get(report["ms_state"], "")) if text]
+    return "no evidence", "%s, but no commit, PR opened or merged, or milestone in the window%s" % (
+        ", ".join([done] + other), "".join("; " + text for text in unknown))
+
+
+def idle(report):
+    """(verdict, reason) of a live session that is idle or waits for a person and made no call
+    in the window; None for any other."""
+    row = report["row"]
+    if report["ended"] or row["status"] not in ("idle", "waiting") or row["age"] is None:
+        return None
+    since = row["status_age"] if row["status_age"] is not None else report["silent"]
+    return "idle", "%s%s, no call in the window" % (row["status"], " for %s" % age(since) if since is not None else "")
 
 
 def delivered(report, start):
@@ -1035,10 +1148,12 @@ def judge(report, rule, start):
         asked = report["last_age"] if report["needs"] else row["recap_age"]
         return "waiting on you", "%s; %s" % ("for %s" % age(asked) if asked is not None else "idle",
                                              "its last message asks" if report["needs"] else "its recap names an action for you")
-    if shown:
+    if not cost["calls"] and idle(report):
+        return idle(report)
+    if evidence(report):
         return "on track", ", ".join(shown)
     if cost["calls"]:
-        return "active", "%s, nothing to show yet" % some(cost["calls"], "call")
+        return no_evidence(report, some(cost["calls"], "call"))
     return "quiet", "nothing in the window" if row["age"] is not None else "no transcript found"
 
 
@@ -1439,9 +1554,9 @@ def tone(report):
     """How a session's verdict is coloured: red, amber, green or grey."""
     if report["verdict"] in ("stale", "spinning", "idle-burn"):
         return "red"
-    if report["verdict"] in ("waiting on you", "no output"):
+    if report["verdict"] in ("waiting on you", "no output", "no evidence"):
         return "amber"
-    return "grey" if report["verdict"] == "quiet" else "green"
+    return "grey" if report["verdict"] in QUIET else "green"
 
 
 def context_brief(report):
@@ -1654,7 +1769,7 @@ def last_embed(folded, quiet, room):
     else:
         title = "Quiet \u00b7 %d" % len(quiet)
     lines = ["%s: **%s**" % (cut(report["name"], EMBED_LABEL), tag(report)) for report in folded]
-    lines += [cut(report["name"], EMBED_LABEL) + (": quiet" if folded else "") for report in quiet]
+    lines += [cut(report["name"], EMBED_LABEL) + ": " + report["verdict"] for report in quiet]
     more = "and %d more in the full report"
     room = min(EMBED_TEXT, room - len(title)) - len(more)
     kept = []
@@ -1673,8 +1788,8 @@ def as_embeds(team):
     """The report as one Discord message: the summary, an embed per session with the ones that
     need attention first, and one last embed for the quiet sessions and for the least urgent
     ones when Discord's limits do not hold everyone."""
-    quiet = [report for report in team["reports"] if report["verdict"] == "quiet"]
-    busy = [report for report in team["reports"] if report["verdict"] != "quiet"]
+    quiet = [report for report in team["reports"] if report["verdict"] in QUIET]
+    busy = [report for report in team["reports"] if report["verdict"] not in QUIET]
     busy.sort(key=lambda r: (EMBED_ORDER.index(r["verdict"]) if r["verdict"] in EMBED_ORDER
                              else len(EMBED_ORDER) + (0 if r["verdict"] == "on track" else 1),
                              -r["cost"]["tokens"], r["name"]))

@@ -110,8 +110,9 @@ Commands below are run from the repo root.
 
 7. **Optional: a team report twice a day.** `team-report.sh` gives each live
    session a block: its goal, what it has to show for the last 24 hours, what
-   it cost, and a verdict (waiting on you, stale, idle-burn, spinning, on
-   track, active, quiet). `--send` posts its digest as one `info` message
+   it cost, and a verdict (waiting on you, stale, idle-burn, no output,
+   spinning, on track, no evidence, idle, quiet; on track needs a commit, a PR
+   or a milestone in the window). `--send` posts its digest as one `info` message
    whose key names the half-day: on Discord a summary and a card per session
    (embeds, as Discord renders no table in a message), elsewhere one line.
    To give a session a name you will recognize there, type `Name: ...` in it,
