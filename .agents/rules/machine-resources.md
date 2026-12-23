@@ -41,10 +41,31 @@ that nothing is left: `sh dev/lib/heavy-run.sh list`.
 - **Slowed by the machine?** Say so in your result instead of retrying: a
   timing failure under load is not evidence about the thing under test.
 
+## A session has a budget
+
+Each session has a share of the processor and of memory
+(`MACHINE_SESSION_CPU`, by default a third of the cores, and
+`MACHINE_SESSION_MEM_GB`, by default a quarter of memory). The watcher adds
+up everything a session started, detached processes included, and marks a
+session that is over. When it is scheduled with `--enforce`:
+
+- Over the processor budget on two checks in a row: the session's busiest
+  processes go to the lowest priority until the rest fits. Only root can
+  undo that, so a job that must run at full speed has to be started again.
+  Do not trust a timing taken from a process that was lowered.
+- Over the memory budget on two checks: the human gets a push. Nothing is
+  stopped.
+
+The session is told by a notice. When one names you, reduce what you run; do
+not detach a job or clear its environment to escape the count. The guard is
+soft: it caps nothing, and it never touches the agent itself, programs that
+drive real hardware (`MACHINE_EXEMPT_PATTERNS`), or a process it cannot
+attribute.
+
 ## The watcher
 
 `sh dev/lib/machine-watch.sh` shows processor and memory per agent session,
-orphans, open heavy jobs and what is over a limit. A scheduler runs it with
+who is over budget, orphans, open heavy jobs and what is over a limit. A scheduler runs it with
 `--alert`: an orphan the launcher started is stopped and reported; any other
 finding is pushed to the human with the command that fixes it.
 

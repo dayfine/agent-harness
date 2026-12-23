@@ -18,10 +18,10 @@ check() { if eval "$2"; then ok "$1"; else bad "$1 [$2]"; fi; }
 
 SNAP="/bin/zsh -c source /home/u/.claude/shell-snapshots/s.sh && while :; do :; done"
 cat > "$T/ps" <<PS
-    1     0     1   0.0   1000 10-00:00:00 /sbin/init
-  300     1   300  80.0   2000    01:34:38 $SNAP
-  301     1   301  70.0   2000    01:34:38 $SNAP
-  302     1   302   0.5   2000    01:34:38 /usr/bin/some-daemon
+    1     0     1   0.0   1000  0 10-00:00:00 /sbin/init
+  300     1   300  80.0   2000  0    01:34:38 $SNAP
+  301     1   301  70.0   2000  0    01:34:38 $SNAP
+  302     1   302   0.5   2000  0    01:34:38 /usr/bin/some-daemon
 PS
 cat > "$T/notify" <<NOTIFY
 #!/bin/sh
@@ -56,6 +56,44 @@ check "what notify said is printed" '[ "$OUT" = "notify: sent" ]'
 rm -f "$T/notify.calls"
 mw MACHINE_ORPHAN_MINUTES=120
 check "nothing wrong: nothing sent, nothing printed" '[ "$RC" -eq 0 ] && [ ! -e "$T/notify.calls" ] && [ -z "$OUT" ]'
+
+echo "machine-watch: the session budget"
+SID=11111111-2222-3333-4444-555555555555
+cat > "$T/ps" <<PS
+    1     0     1   0.0    1000  0 10-00:00:00 /sbin/init
+  300     1   300 700.0 9000000  0    01:34:38 python3 /w/fit.py --key SECRETARG
+  301     1   301 300.0    2000  0    01:34:38 /g/gamepilot_daemon --serial x
+  302     1   302 900.0    2000  0    01:34:38 python3 /w/of-no-session.py
+PS
+cat > "$T/environ" <<ENVIRON
+  300 python3 /w/fit.py --key SECRETARG TOKEN=SECRETENV CLAUDE_CODE_SESSION_ID=$SID
+  301 /g/gamepilot_daemon --serial x TOKEN=SECRETENV CLAUDE_CODE_SESSION_ID=$SID
+  302 python3 /w/of-no-session.py TOKEN=SECRETENV
+ENVIRON
+cat > "$T/notices" <<NOTICES
+#!/bin/sh
+echo "\$PWD \$*" >> "$T/notices.calls"
+NOTICES
+mkdir -p "$T/sessions" "$T/proj"
+printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "name": "fits"}' "$$" "$SID" "$T/proj" > "$T/sessions/1.json"
+rm -rf "$T/state" "$T/notify.calls"
+budget() { # options, seconds; a check at that second with budgets of 400% and 6 GB
+  OPTS=$1
+  mw BOARD_SESSIONS_DIR="$T/sessions" MACHINE_WATCH_ENVIRON="$T/environ" MACHINE_WATCH_NOTICES="$T/notices" \
+    MACHINE_SESSION_CPU=400 MACHINE_SESSION_MEM_GB=6 MACHINE_WATCH_NOW=$((1768219200 + $2))
+}
+budget --no-du 0
+check "the screen marks a session over both budgets, found by its environment" 'printf "%s\n" "$OUT" | grep -q "^  fits  *1000%  *9.2G  *2  OVER cpu  OVER memory"'
+budget "--enforce --dry-run" 0
+check "--dry-run says at once what it would do, and keeps and sends nothing" 'printf "%s\n" "$OUT" | grep -q "would lower to the lowest priority: 300 python3 fit.py$" && [ ! -e "$T/state/agent-harness/machine-session-over.json" ] && [ ! -e "$T/notify.calls" ] && [ ! -e "$T/notices.calls" ]'
+budget --enforce 0
+check "the first check over budget does nothing" '[ "$RC" -eq 0 ] && [ -z "$OUT" ] && [ ! -e "$T/notify.calls" ]'
+budget --enforce 600
+check "the second lowers the busy process, not the daemon and not a process of no session" 'printf "%s\n" "$OUT" | grep -q "session fits (11111111): 700% cpu over its 400% budget; would lower to the lowest priority: 300 python3 fit.py$"'
+check "memory is pushed to the human, and the owner is told of both by a notice in its folder" 'grep -q "^send --kind needs-you .*--key machine-session-mem-11111111-20260112 session fits .*holds 9.2G" "$T/notify.calls" && [ "$(wc -l < "$T/notify.calls" | tr -d " ")" -eq 1 ] && [ "$(grep -c "/proj post machine-watch: session fits" "$T/notices.calls")" -eq 2 ]'
+check "no environment and no argument is shown, sent or kept" '! printf "%s\n" "$OUT" | grep -q SECRET && ! grep -rq SECRET "$T/state" "$T/notify.calls" "$T/notices.calls"'
+budget "--alert --no-du --dry-run" 0
+check "--dry-run with --alert or without --enforce: exit 4" '[ "$RC" -eq 4 ]'
 
 echo "machine-watch: the command line"
 OPTS="--frob"

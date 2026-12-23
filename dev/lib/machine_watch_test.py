@@ -10,17 +10,17 @@ import machine_watch as mw
 
 SNAP = "/bin/zsh -c source /home/u/.claude/shell-snapshots/snap.sh && while :; do :; done"
 PS = """\
-    1     0     1   0.0   1000 10-00:00:00 /sbin/init
-  100     1   100   2.0  50000    05:00:00 claude
-  110   100   110  50.0  20000       10:00 /bin/zsh -c make
-  111   110   110  30.5  10000       09:59 cc1 a.c
-  200     1   200   1.0  40000    01:00:00 claude
-  300     1   300  80.0   2000    01:34:38 %s
-  301     1   301  70.0   2000    01:34:38 %s
-  302     1   302   0.5   2000    01:34:38 /usr/bin/some-daemon --flag
-  400     1   400  90.0   2000       02:00 %s
-  500     1   500  60.0   3000       20:00 sleep 300
-  501     1   500  60.0   3000       20:00 sleep 300
+    1     0     1   0.0   1000  0 10-00:00:00 /sbin/init
+  100     1   100   2.0  50000  0    05:00:00 claude
+  110   100   110  50.0  20000  0       10:00 /bin/zsh -c make
+  111   110   110  30.5  10000  0       09:59 cc1 a.c
+  200     1   200   1.0  40000  0    01:00:00 claude
+  300     1   300  80.0   2000  0    01:34:38 %s
+  301     1   301  70.0   2000  0    01:34:38 %s
+  302     1   302   0.5   2000  0    01:34:38 /usr/bin/some-daemon --flag
+  400     1   400  90.0   2000  0       02:00 %s
+  500     1   500  60.0   3000  0       20:00 sleep 300
+  501     1   500  60.0   3000  0       20:00 sleep 300
 garbage line
 """ % (SNAP, SNAP, SNAP.replace("snap.sh", "other.sh").replace("while :; do :; done", "true"))
 
@@ -46,21 +46,26 @@ class ParsePs(unittest.TestCase):
         self.assertEqual(make["command"], "/bin/zsh -c make")
 
     def test_comma_decimal(self):
-        self.assertEqual(mw.parse_ps("1 0 1 12,5 10 00:01 x")[0]["cpu"], 12.5)
+        self.assertEqual(mw.parse_ps("1 0 1 12,5 10 0 00:01 x")[0]["cpu"], 12.5)
+
+
+def by_owner(text, sessions):
+    procs = mw.parse_ps(text)
+    return mw.by_owner(procs, mw.budget.owners(procs, sessions))
 
 
 class ByOwner(unittest.TestCase):
     def test_tree_goes_to_the_nearest_session(self):
-        rows = dict((row[0], row[1:]) for row in mw.by_owner(mw.parse_ps(PS), {100: "build", 200: "dex"}))
+        rows = dict((row[0], row[1:]) for row in by_owner(PS, {100: "build", 200: "dex"}))
         self.assertEqual(rows["build"], (82.5, (50000 + 20000 + 10000) * 1024, 3))
         self.assertEqual(rows["dex"], (1.0, 40000 * 1024, 1))
         self.assertEqual(rows[mw.NO_SESSION][2], 7)
 
     def test_heaviest_first(self):
-        self.assertEqual(mw.by_owner(mw.parse_ps(PS), {100: "build", 200: "dex"})[0][0], mw.NO_SESSION)
+        self.assertEqual(by_owner(PS, {100: "build", 200: "dex"})[0][0], mw.NO_SESSION)
 
     def test_parent_loop_ends(self):
-        self.assertEqual(mw.by_owner(mw.parse_ps("5 6 5 1.0 1 00:01 a\n6 5 6 1.0 1 00:01 b"), {})[0][3], 2)
+        self.assertEqual(by_owner("5 6 5 1.0 1 0 00:01 a\n6 5 6 1.0 1 0 00:01 b", {})[0][3], 2)
 
 
 class Orphans(unittest.TestCase):
