@@ -16,13 +16,21 @@ A heavy job is anything meant to use several cores or to outlive the command
 that started it: a load or stress test, a long build, a batch over many
 files, a loop left in the background. Start it with
 
-    sh dev/lib/heavy-run.sh run --name WHAT [--timeout SECONDS] -- COMMAND
+    sh dev/lib/heavy-run.sh run --name WHAT --cores N [--mem GB] [--timeout SECONDS] -- COMMAND
 
 and never with a bare `&`, `nohup` or a background loop in the shell. The
-launcher takes one of a fixed number of slots, runs the command at low
+launcher takes one of a fixed number of slots and N cores of the machine's
+and the session's total (1 when you do not say), runs the command at low
 priority in its own process group, records it, and stops the whole group
 when the command ends, on a signal and at the time limit. A refusal (exit
-3) means every slot is taken: wait, do not go around it.
+3) means there is no room: wait or ask for less, do not go around it.
+
+Declare what the job really uses. The launcher passes N on through the
+variables thread pools read; a command with a worker count of its own (`-j`,
+a pool size) needs the same N there. A hook, where the machine registers it,
+refuses a few raw heavy commands (`HEAVY_RAW_PATTERNS`). It does not see a
+script that starts workers itself, so a command it lets through is not
+thereby light.
 
 Give a time limit whenever the job has a natural end. After the job, check
 that nothing is left: `sh dev/lib/heavy-run.sh list`.

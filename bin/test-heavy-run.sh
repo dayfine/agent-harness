@@ -31,7 +31,7 @@ check() { if eval "$2"; then ok "$1"; else bad "$1 [$2]"; fi; }
 new() {
   S="$T/$1"; shift
   mkdir -p "$S"
-  ENVV="HEAVY_STATE=$S HEAVY_RUN_CONF=$T/none HEAVY_SLOTS=2 HEAVY_WAIT=0 $*"
+  ENVV="HEAVY_STATE=$S HEAVY_RUN_CONF=$T/none HEAVY_SLOTS=2 HEAVY_WAIT=0 CLAUDE_CODE_SESSION_ID= CLAUDE_SESSION_ID= $*"
 }
 hr() { # heavy-run.sh arguments; sets RC, stdout in $S/out, stderr in $S/err
   RC=0
@@ -108,6 +108,56 @@ mkdir -p "$S/slots/1"; echo 999999 > "$S/slots/1/pid"
 hr run -- true
 check "a slot whose launcher is gone is taken over" '[ "$RC" -eq 0 ]'
 
+echo "heavy-run: cores"
+new cores HEAVY_SLOTS=4 HEAVY_CORES=6 HEAVY_SESSION_CORES=4
+cat > "$S/hold.sh" <<HOLD
+i=0
+while [ ! -e "$S/release" ] && [ "\$i" -lt 60 ]; do i=\$((i + 1)); sleep 1; done
+HOLD
+PLAIN=$ENVV
+ENVV="$PLAIN HEAVY_AGENT=one"
+hr_bg run --cores 3 -- sh "$S/hold.sh"
+wait_for '[ "$(events open)" -eq 1 ]' || true
+hr run --cores 2 -- true
+check "a session over its own cores is refused, exit 3, and told what it has" '[ "$RC" -eq 3 ] && grep -q "2 core(s) asked for, this session has 3 of its 4" "$S/err"'
+check "a refused job gives its slot back" '[ "$(ls "$S/slots")" = 1 ]'
+hr run -- true
+check "one core still fits" '[ "$RC" -eq 0 ]'
+ENVV="$PLAIN HEAVY_AGENT=two"
+hr run --cores 3 -- true
+check "another session has its own share" '[ "$RC" -eq 0 ]'
+hr run --cores 4 -- true
+check "the machine's total holds for all: exit 3" '[ "$RC" -eq 3 ] && grep -q "4 core(s) asked for, 3 of the machine.s 6 are taken" "$S/err"'
+hr run --wait 60 --cores 5 -- true
+check "more than it may ever have is refused without a wait" '[ "$RC" -eq 3 ] && grep -q "more than the 4 it may ever have" "$S/err"'
+: > "$S/release"
+wait "$BG" || true
+ENVV=$PLAIN
+hr run --cores 6 -- true
+check "a job of no session has only the machine's limit" '[ "$RC" -eq 0 ]'
+for bad in 0 x 1.5; do
+  hr run --cores "$bad" -- true
+  check "--cores $bad: exit 4" '[ "$RC" -eq 4 ]'
+done
+ENVV="$PLAIN GOMAXPROCS=9 OMP_NUM_THREADS="
+hr run --cores 2 -- sh -c 'echo "$OMP_NUM_THREADS $PYTHON_CPU_COUNT $HEAVY_JOB_CORES $GOMAXPROCS"'
+check "the job is told its cores; a variable already set is kept" '[ "$(cat "$S/out")" = "2 2 2 9" ]'
+
+echo "heavy-run: memory"
+new mem HEAVY_MEM_FREE_GB=10 HEAVY_MEM_FLOOR_GB=2 MACHINE_SESSION_MEM_GB=6.5 HEAVY_AGENT=one
+hr run --mem 6 -- true
+check "what fits starts" '[ "$RC" -eq 0 ]'
+hr run --mem 7 -- true
+check "over the session's share: exit 3" '[ "$RC" -eq 3 ] && grep -q "7 GB asked for, this session.s jobs declare 0 of its 6 GB" "$S/err"'
+ENVV="$ENVV HEAVY_AGENT="
+hr run --mem 8 -- true
+check "with no session, up to the floor" '[ "$RC" -eq 0 ]'
+hr run --mem 9 -- true
+check "into the floor: exit 3" '[ "$RC" -eq 3 ] && grep -q "10 GB available and 2 GB of it kept free" "$S/err"'
+ENVV="$ENVV HEAVY_MEM_FREE_GB= HEAVY_MEM_FLOOR_GB=0"
+hr run --mem 100000 -- true
+check "the machine's own free memory is read" '[ "$RC" -eq 3 ] && grep -q "100000 GB asked for, [0-9]* GB available" "$S/err"'
+
 echo "heavy-run: reap"
 new reap HEAVY_SLOTS=1
 hr_bg run --name lost -- env K="$S/kids" sh -c "$KIDS"
@@ -130,13 +180,15 @@ echo "heavy-run: priority"
 new nice HEAVY_NICE=7
 BASE=$(ps -o ni= -p $$ | tr -d ' ')
 hr run -- sh -c 'ps -o ni= -p $$ | tr -d " "'
-check "the job runs HEAVY_NICE below its launcher" '[ "$(cat "$S/out")" -eq "$((BASE + 7))" ]'
+WANT=$((BASE + 7))
+BELOW='[ "$(cat "$S/out")" -eq "$WANT" ] || { [ "$WANT" -gt 19 ] && [ "$(cat "$S/out")" -ge 19 ]; }'
+check "the job runs HEAVY_NICE below its launcher, or at the lowest priority" "$BELOW"
 new yield HEAVY_NICE=7 HEAVY_YIELD_CMD=true
 hr run -- sh -c 'ps -o ni= -p $$ | tr -d " "'
 check "while HEAVY_YIELD_CMD holds it runs at the lowest priority, and says so" '[ "$(cat "$S/out")" -ge 19 ] && grep -q "priority 19" "$S/err"'
 new noyield HEAVY_NICE=7 HEAVY_YIELD_CMD=false
 hr run -- sh -c 'ps -o ni= -p $$ | tr -d " "'
-check "when it does not hold, the usual priority" '[ "$(cat "$S/out")" -eq "$((BASE + 7))" ]'
+check "when it does not hold, the usual priority" "$BELOW"
 
 echo ""
 echo "heavy-run: $PASS passed, $FAIL failed"
