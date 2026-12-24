@@ -381,6 +381,10 @@ cores or to outlive the command that started it.
 
 - It takes one of a fixed number of slots, and waits or is refused when
   none is free.
+- It counts the job as the cores it declares (`--cores`, 1 by default),
+  against a total for the machine and one for the session, so one session
+  cannot take every slot. Declared memory (`--mem`) is checked against what
+  is available before the start.
 - It starts the command at low priority in its own process group, with a
   time limit when one is given.
 - It records the job (id, process group, name, folder, agent, command) in a
@@ -390,6 +394,12 @@ cores or to outlive the command that started it.
 - While a scarce run is open in a ledger the machine's config names, a heavy
   job waits or runs at the lowest priority: hardware runs outrank
   background load.
+
+`heavy-run-hook.sh` refuses a few raw commands that are heavy beyond doubt
+(`make -j` with no number, a stress tool), so that habit does not go around
+the launcher. It reads the command line only: a script that starts its own
+workers passes, and those caused the case behind the session budget. That
+budget is what catches them, after the fact.
 
 `heavy-run.sh list` shows the open jobs, and `heavy-run.sh reap` stops the
 groups of jobs whose launcher is gone.
@@ -580,8 +590,9 @@ For "The machine's own resources":
   transcripts.
 - The share numbers (slots, memory floor, how long an orphan may run) are
   guesses until the watcher has run for a while.
-- What counts as heavy is a judgment the rule can only describe. A hook
-  that sees a backgrounded loop could refuse it; not designed.
+- What counts as heavy is a judgment the rule can only describe. The hook
+  covers a short list of commands; whether a backgrounded loop belongs on it
+  is open.
 - `verify` cannot tell a forged launch id from a real one. Whether any
   project needs the key-holding binding for that reason is not known yet.
 - The ledger is local to one machine. A resource used from two machines
