@@ -60,7 +60,7 @@ dev/
   lib/scarce-run.sh            — ledger + gate + watched run for a scarce verifier; 0 passed, 10 failed, 3 refused; verify, key and shims bind the resource for any agent CLI (config: dev/scarce-run.conf)
   lib/scarce-run-hook.sh       — PreToolUse hook: refuses the raw scarce-run command outside scarce-run.sh
   lib/heavy-run.sh             — heavy-job launcher: slots, low priority, own process group, stops the group at the end; list, reap
-  lib/machine-watch.sh         — processor and memory per agent session, orphans, disk and load limits; --alert pushes (program: machine_watch.py)
+  lib/machine-watch.sh         — processor and memory per agent session, orphans, disk and load limits; --alert pushes, --enforce lowers the priority of a session over its budget (programs: machine_watch.py, session_budget.py)
   lib/lane-run.sh              — launcher for unattended runs of another agent CLI: one slot per plan, runs log, notify at the end or when quiet; list, reap
   lib/worktree-gc.sh           — removes finished worktrees (PR merged, clean and pushed, or scratch unchanged 3 days; leftovers archived), expires archive branches; dry run unless --apply; check-add for the hook
   lib/worktree-add-hook.sh     — PreToolUse hook: refuses `git worktree add` while a MACHINE_DISK_BUDGETS folder is over budget

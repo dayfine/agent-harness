@@ -400,8 +400,9 @@ groups of jobs whose launcher is gone.
 holds no state of its own beyond a small cache.
 
 - **By owner.** Each process is attributed to an agent session by walking
-  up its parents to a session the adapters know. The board shows processor
-  and memory per session.
+  up its parents to a session the adapters know, and failing that by the
+  session id in its environment ("The session budget"). The board shows
+  processor and memory per session.
 - **Orphans.** A process whose parent is gone, that an agent's shell
   started (by its command line or by the jobs log), and that has used real
   processor time for longer than a set time.
@@ -413,14 +414,55 @@ finding, names the owner when one is known, and includes the command that
 fixes it. For an orphan that the launcher started it runs
 `heavy-run.sh reap` itself and says so; for any other it only pushes.
 
+### The session budget
+
+Slots limit the jobs that go through the launcher. They say nothing about
+the rest: on 2026-12-23 two agents started worker pools without it and the
+load average reached 69 on 12 cores, while the watcher put most of that
+under "(no session)" because the workers were detached. So each session has
+a processor and a memory budget, and `machine-watch.sh --enforce` holds it to
+them on a schedule.
+
+- **Attribution.** A detached process keeps its environment, which names the
+  session (`CLAUDE_CODE_SESSION_ID`). An environment also holds secrets, so
+  one function reads it and only the id leaves that function. It is read
+  only for processes no session is a parent of.
+- **Processor.** After two checks over budget, the busiest processes go to
+  the lowest priority until what is left fits. Work already at that priority
+  is not counted, since it yields to everything else.
+- **Memory.** After two checks over budget, the human gets a push and the
+  session a notice. Lowering a priority frees no memory, and stopping a
+  process stays with its owner.
+
+This is a soft guard, because macOS offers no hard one. It has no
+counterpart to Linux's cgroups for a group of processes. Checked on macOS 27
+without root: `taskpolicy -m 200` let a program allocate 600 MB, and
+`setrlimit` refused a limit on memory. `taskpolicy -b` moves a process to the
+background band, which is stronger than the lowest priority and, unlike it,
+can be undone by the user (`-B`); it is not used, since a wrongly chosen
+process would suffer more. On Linux, cgroups would be the better tool.
+
+What it misses:
+
+- macOS hides the environment of its own programs (`sh`, `zsh`, `sleep`), so
+  a detached shell loop stays under "(no session)". The orphan check covers
+  that case.
+- A service a session starts for everyone, a `tmux` server for example,
+  hands its session id to all that runs in it.
+- `ps` reports processor use averaged over about a minute on macOS, but over
+  the life of the process on Linux, where a long-lived process that turns
+  busy is noticed late.
+- Many short processes: each may end before the second check.
+- Resident memory counts shared pages once per process and leaves out
+  compressed ones.
+
 ### What this part does not include
 
 - Hard limits by the operating system (containers, cgroups, per-user
   quotas). The launcher lowers priority and bounds count and time; it does
   not cap memory.
-- Stopping a process that the launcher did not start. Attribution by
-  parent is lost once a process is orphaned, and a wrong guess stops
-  someone's work.
+- Stopping a process that the launcher did not start. Attribution can be
+  wrong, and a wrong guess stops someone's work.
 - Scheduling between sessions. Slots bound the number of heavy jobs; which
   session gets the next one is first come, first served.
 
@@ -515,6 +557,9 @@ For "The machine's own resources":
 
 14. `heavy-run.sh` and the rule that heavy jobs go through it.
 15. `machine-watch.sh`, its section on the board and its alert.
+16. The session budget in `machine-watch.sh`.
+17. Slots that count cores and declared memory, and a hook that refuses a
+    raw heavy command.
 
 ## Open
 
