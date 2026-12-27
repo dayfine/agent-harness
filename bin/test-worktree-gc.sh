@@ -206,6 +206,15 @@ check "WORKTREE_GC_MERGED_HOURS: 2h < 5h, kept" 'line_has "$D/wt/fresh " "idle 2
 RUN_ENV="WORKTREE_GC_NOW=$((NOWS + 3 * 3600))"
 gc --apply --root "$D/wt"
 check "idle 2h: removed" 'gone fresh && out_has "removed 1"'
+new gcd
+add_wt rested b-r; push_wt rested
+# `git gc` in the primary checkout rewrites each worktree's reflog file: the file's time is
+# then the time of the gc, while its last entry is still the last move of HEAD.
+python3 -c 'import os, sys; os.utime(sys.argv[1], (int(sys.argv[2]),) * 2)' \
+  "$(w rested rev-parse --absolute-git-dir)/logs/HEAD" "$((NOWS + 29 * 3600))"
+RUN_ENV="WORKTREE_GC_NOW=$((NOWS + 30 * 3600))"
+gc --root "$D/wt"
+check "a reflog file rewritten an hour ago (git gc) does not reset the idle time" 'line_has "would remove: $D/wt/rested " "clean and pushed, idle 29h"'
 
 echo "worktree-gc: without gh"
 new nogh
@@ -272,6 +281,15 @@ check "an over-budget size 20 minutes old is measured again: allowed" '[ "$RC" -
 printf "MACHINE_DISK_BUDGETS='%s 0.000001'\n" "$D/wt" > "$D/machine.conf"
 ca
 check "no cache: du measures, over a tiny budget: exit 3, size cached" '[ "$RC" -eq 3 ] && [ "$(cut -f3 "$D/du.tsv")" = "$D/wt" ]'
+mkdir "$D/data"
+printf "MACHINE_DISK_BUDGETS='%s 1\n%s 1'\n" "$D/wt" "$D/data" > "$D/machine.conf"
+printf '%s\t%s\t%s\n%s\t%s\t%s\n' "$NOWS" 1000 "$D/wt" "$NOWS" 5000000000 "$D/data" > "$D/du.tsv"
+ca
+check "a budget folder with no git checkout, over its budget: allowed" '[ "$RC" -eq 0 ] && [ ! -s "$D/out" ]'
+printf "MACHINE_DISK_BUDGETS='%s 1'\n" "$D/repo" > "$D/machine.conf"
+printf '%s\t%s\t%s\n' "$NOWS" 5000000000 "$D/repo" > "$D/du.tsv"
+ca
+check "a budget on a checkout itself, over: exit 3" '[ "$RC" -eq 3 ] && out_has "$D/repo holds 5.0G, over its 1G budget"'
 
 echo "worktree-add-hook:"
 printf "MACHINE_DISK_BUDGETS='%s 1'\n" "$D/wt" > "$D/machine.conf"

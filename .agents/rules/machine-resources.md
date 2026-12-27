@@ -111,9 +111,11 @@ did not get them removed. So three things do it:
   one before then. Without `--apply` it only says what it would do.
 - **A hook refuses a new worktree over budget.** `worktree-add-hook.sh`, a
   PreToolUse hook on the Bash tool registered in the machine's settings,
-  refuses `git worktree add` while a folder of `MACHINE_DISK_BUDGETS` is
-  over its budget. The refusal lists that folder's worktrees whose pull
-  request is merged. Remove your own first, or reuse one; do not go around
+  refuses `git worktree add` while a folder of `MACHINE_DISK_BUDGETS` that
+  holds code (a git checkout, or a folder of them) is over its budget. The
+  refusal lists that folder's worktrees whose pull request is merged. A
+  budget on a folder of run records, caches or scratch never refuses one:
+  the watcher reports it. Remove your own first, or reuse one; do not go around
   the hook. Only the human adds one anyway (`WORKTREE_GC_HUMAN=1`).
 
 To keep a worktree past its merge, put its path in the keep file or

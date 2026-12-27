@@ -27,11 +27,16 @@
 #       For a hook (worktree-add-hook.sh): may a session add a worktree now? Exit 0 yes, quietly;
 #       exit 3 when a folder of MACHINE_DISK_BUDGETS is over its budget, printing which, the
 #       worktrees under it whose pull request is merged (the MERGED rule, idle time aside), and
-#       the fix. WORKTREE_GC_HUMAN=1 allows it.
+#       the fix. Only a budget folder that holds code counts: one that is a git checkout or has
+#       one directly under it. A budget on any other folder (run records, caches, scratch) is
+#       machine-watch.sh's to report and no reason to refuse a worktree. WORKTREE_GC_HUMAN=1
+#       allows it.
 #
 # Idle is the hours since the newest of: the worktree folder's modification time, its HEAD
-# commit's commit time, and the last move of its HEAD (the reflog file). Editing a file deep in
-# the tree does not count; a commit, a checkout or a new top-level file does.
+# commit's commit time, and the last move of its HEAD (the time in the last entry of its
+# reflog; not the reflog file's own time, which `git gc` in the primary checkout resets for
+# every worktree). Editing a file deep in the tree does not count; a commit, a checkout or a
+# new top-level file does.
 #
 # The MERGED rule asks `gh pr list` (gh on PATH, or WORKTREE_GC_GH) about the branch on the
 # remote "origin" when that is a github.com URL. Without gh, or when gh fails, the rule is
@@ -81,6 +86,16 @@ _expand() { # a leading ~ is the home folder
 }
 _physical() { (cd "$1" 2>/dev/null && pwd -P); }
 _mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+_reflog_time() { # the time in the last entry of a reflog file; nothing when it has none
+  tail -n 1 "$1" 2>/dev/null | cut -f1 | sed -n 's/^.* \([0-9][0-9]*\) [-+][0-9][0-9]*$/\1/p'
+}
+_holds_checkouts() { # is the folder a git checkout, or is one directly under it?
+  [ ! -e "$1/.git" ] || return 0
+  for sub in "$1"/*/; do
+    [ ! -e "${sub}.git" ] || return 0
+  done
+  return 1
+}
 
 _load_conf() {
   conf=${HEAVY_RUN_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-harness/machine.conf}
@@ -233,9 +248,7 @@ _decide() { # worktree
 
   newest=$(git -C "$wt" log -1 --format=%ct 2>/dev/null || echo 0)
   _is_number "$newest" || newest=0
-  for f in "$wt" "$gitdir/logs/HEAD"; do
-    [ -e "$f" ] || continue
-    m=$(_mtime "$f")
+  for m in "$(_mtime "$wt")" "$(_reflog_time "$gitdir/logs/HEAD")"; do
     _is_number "$m" && [ "$m" -gt "$newest" ] && newest=$m
   done
   idle=$(( (NOW - newest) / 3600 ))
@@ -500,6 +513,7 @@ _cmd_check_add() {
     folder=$(_expand "$folder")
     [ "$folder" = / ] || folder=${folder%/}
     [ -d "$folder" ] || continue
+    _holds_checkouts "$folder" || continue
     if _folder_over "$folder" "$gb"; then
       over="$over$folder	$SIZE	$gb$NL"
     fi
